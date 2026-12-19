@@ -1,6 +1,6 @@
 name: "TVHeadend Enhanced"
 guid: "10deb033-e126-48af-887a-8ca69dc8ef98"
-version: "1.0.0.0"
+version: "1.0.0.1"
 targetAbi: "12.4.0.0"
 framework: "net10.0"
 owner: "nuggex"
@@ -10,6 +10,5 @@ category: "LiveTV"
 artifacts:
   - "TVHeadEnd.dll"
 changelog: |-
-  - Use TVHeadend tickets for live streams and recordings.
-  - Improve HTSP processing, guide refresh and channel artwork.
-  - Add optional fast switching and H.264 video copy.
+  - Replace stale channel image references with cached icons on Jellyfin 12.4.
+  - Restart Jellyfin and run Refresh Guide once after updating.

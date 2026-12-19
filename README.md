@@ -71,8 +71,13 @@ For a local preview, build in Release mode and run `python3 scripts/package.py` 
 ## Channel artwork
 
 The plugin caches TVHeadend channel icons in Jellyfin's cache directory.
-It checks for updates after 24 hours or when the icon
-URL changes. External HTTP and HTTPS icons are handled by Jellyfin.
+It checks for updates after 24 hours or when the icon URL changes.
+Jellyfin handles external HTTP and HTTPS icons.
+
+If programmes show logos but existing channels have blank images, update to
+1.0.0.1 or later, restart Jellyfin and run **Refresh Guide** under Scheduled
+Tasks. This replaces stale channel image references with the cached paths.
+
 Programmes without artwork reuse their channel's cached local icon. A guide
 refresh associates the same file with each listing without copying the image
 or requesting a remote logo per programme.

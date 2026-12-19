@@ -254,7 +254,14 @@ async Task<ChannelInfo[]> Populate()
     var channels = Channels();
     await ChannelIconCache.PopulateAsync(channels, endpoint, credential, dir.FullName, NullLogger.Instance, token);
     Check(File.Exists(channels[0].ImagePath) && channels[0].ImagePath == channels[1].ImagePath);
-    Check(channels[0].ImageUrl == null && channels[2].ImageUrl == "https://example.org/logo.png" && channels[3].ImageUrl == null);
+    // Both newly downloaded and cached files must replace a previous remote URL
+    // and match Jellyfin's stored primary path on subsequent guide refreshes.
+    foreach (var channel in channels.Take(2))
+    {
+        Check(channel.HasImage == true && Path.IsPathFullyQualified(channel.ImagePath));
+        Check(string.Equals(channel.ImageUrl, channel.ImagePath, StringComparison.Ordinal));
+    }
+    Check(channels[2].ImageUrl == "https://example.org/logo.png" && channels[3].ImageUrl == null);
     return channels;
 }
 

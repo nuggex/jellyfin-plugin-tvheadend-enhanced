@@ -121,6 +121,9 @@ internal static class ChannelIconCache
 
                 foreach (var channel in pair.Value)
                 {
+                    // Jellyfin 12.4 compares ImageUrl with the stored primary path before
+                    // applying ImagePath. Use the same local path to replace stale icons once.
+                    channel.ImageUrl = path;
                     channel.ImagePath = path;
                     channel.HasImage = path != null;
                 }
