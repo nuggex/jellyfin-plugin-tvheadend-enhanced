@@ -1,6 +1,6 @@
 name: "TVHeadend Enhanced"
 guid: "10deb033-e126-48af-887a-8ca69dc8ef98"
-version: 1
+version: "1.0.0.0"
 targetAbi: "12.4.0.0"
 framework: "net10.0"
 owner: "nuggex"

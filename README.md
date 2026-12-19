@@ -3,7 +3,20 @@
 TVHeadend Enhanced is an independent fork of the [Jellyfin TVHeadend plugin](https://github.com/jellyfin/jellyfin-plugin-tvheadend), distributed under the [MIT license](LICENSE).
 It adds cached channel artwork, programme icon fallback, faster guide processing and optional playback optimizations.
 
-## Build and install
+## Install and update from Jellyfin
+
+1. In Dashboard → Plugins → Repositories, add **TVHeadend Enhanced** with this repository URL.
+
+   ```text
+   https://github.com/nuggex/jellyfin-plugin-tvheadend-enhanced/releases/latest/download/manifest.json
+   ```
+
+2. Save, open the plugin catalog, select **TVHeadend Enhanced**, and install the latest compatible version.
+3. Restart Jellyfin, check the plugin settings and refresh the guide. Leave automatic updates enabled for this plugin to receive future compatible releases.
+
+If you already installed the original TVHeadend plugin or copied a DLL manually, stop Jellyfin first. Back up `TVHeadEnd.xml`, move the old plugin directory outside the plugins folder, and start Jellyfin before installing from the catalog. Both plugins share the same assembly and configuration names.
+
+## Manual build and install
 
 Use the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0). This build references Jellyfin.Controller 12.4.0.
 
@@ -16,7 +29,6 @@ dotnet publish TVHeadEnd/TVHeadEnd.csproj --configuration Release --output bin
 3. Restart Jellyfin and open Dashboard → Plugins → TVHeadend Enhanced. Verify the connection settings, refresh the guide and refresh the recording folders.
 
 The fork has its own plugin ID (`10deb033-e126-48af-887a-8ca69dc8ef98`) and reuses `TVHeadEnd.xml`.
-Run only one version at a time because both versions use the same assembly and configuration names.
 
 ## Playback and credentials
 
@@ -47,6 +59,14 @@ To benchmark guide decoding and conversion separately from network and database
 time, run `dotnet run --project tests -c Release -- --benchmark`.
 It reports five measured runs after warmup using 91 synthetic channel responses
 of 164 events each. Allocations cover the current thread only.
+
+## Publishing updates
+
+Set a higher four-part version in `Directory.Build.props` and `build.yaml`. Update the changelog and keep `targetAbi` aligned with Jellyfin.Controller. After the changes pass CI on `main`, push a matching tag such as `v1.0.0.1`.
+
+GitHub Actions runs the checks again, packages the DLL and license, and publishes the ZIP and `manifest.json` in one GitHub Release. Each manifest includes previous releases so older servers can still find compatible builds. Keep older release assets available. Publish every stable release through this workflow so the repository URL continues to work.
+
+For a local preview, build in Release mode and run `python3 scripts/package.py` with PyYAML installed. The generated files are in `dist/`. Only the manifest distributed with the release has the checksum for the published ZIP.
 
 ## Channel artwork
 
