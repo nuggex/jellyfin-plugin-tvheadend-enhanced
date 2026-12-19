@@ -1,15 +1,15 @@
-name: "TVHeadend"
-guid: "3fd018e5-5e78-4e58-b280-a0c068febee0"
-imageUrl: "https://repo.jellyfin.org/releases/plugin/images/jellyfin-plugin-tvheadend.png"
-version: 15
-targetAbi: "12.0.0.0"
+name: "TVHeadend Enhanced"
+guid: "10deb033-e126-48af-887a-8ca69dc8ef98"
+version: 1
+targetAbi: "12.4.0.0"
 framework: "net10.0"
-owner: "jellyfin"
-overview: "Manage TVHeadend from Jellyfin"
-description: "Manage TVHeadend from Jellyfin"
+owner: "nuggex"
+overview: "Live TV and recordings from TVHeadend"
+description: "Jellyfin integration with cached channel icons, guide improvements and optional faster channel switching."
 category: "LiveTV"
 artifacts:
   - "TVHeadEnd.dll"
 changelog: |-
-  - Fix HTSP handling across TVHeadend versions (#114) @Shadowghost, @crobibero
-  - Enable Analyzers and migrate to slnx (#113) @Shadowghost, @crobibero
+  - Use TVHeadend tickets for live streams and recordings.
+  - Improve HTSP processing, guide refresh and channel artwork.
+  - Add optional fast switching and H.264 video copy.

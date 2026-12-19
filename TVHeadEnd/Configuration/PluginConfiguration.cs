@@ -54,6 +54,10 @@ namespace TVHeadEnd.Configuration
 
         public bool EnableSubsMaudios { get; set; }
 
+        public bool EnableVideoCopy { get; set; }
+
+        public bool FastChannelSwitching { get; set; }
+
         public bool ForceDeinterlace { get; set; }
 
         public bool IncludeUnnumberedChannels { get; set; }

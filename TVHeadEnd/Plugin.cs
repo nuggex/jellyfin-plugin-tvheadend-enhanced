@@ -13,13 +13,16 @@ namespace TVHeadEnd
     /// </summary>
     public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
     {
-        private static readonly Guid _pluginId = new Guid("3fd018e5-5e78-4e58-b280-a0c068febee0");
+        private static readonly Guid _pluginId = new Guid("10deb033-e126-48af-887a-8ca69dc8ef98");
 
         public Plugin(IApplicationPaths applicationPaths, IXmlSerializer xmlSerializer)
             : base(applicationPaths, xmlSerializer)
         {
             Instance = this;
+            IconDirectory = System.IO.Path.Combine(applicationPaths.CachePath, "tvheadend-icons");
         }
+
+        internal string IconDirectory { get; }
 
         /// <summary>
         /// Gets the instance.
@@ -31,7 +34,7 @@ namespace TVHeadEnd
         /// Gets the name of the plugin.
         /// </summary>
         /// <value>The name.</value>
-        public override string Name => "TVHeadend";
+        public override string Name => "TVHeadend Enhanced";
 
         /// <summary>
         /// Gets the description.

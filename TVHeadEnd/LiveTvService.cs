@@ -10,12 +10,12 @@ using MediaBrowser.Controller.MediaEncoding;
 using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.Entities;
 using MediaBrowser.Model.MediaInfo;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
 using TVHeadEnd.DataHelper;
 using TVHeadEnd.Helper;
 using TVHeadEnd.HTSP;
 using TVHeadEnd.HTSP.Responses;
-using TVHeadEnd.TimeoutHelper;
 using static TVHeadEnd.TicketType;
 
 namespace TVHeadEnd
@@ -33,6 +33,7 @@ namespace TVHeadEnd
         private const int BroadcastTypeNewOrUnknown = 1;
 
         private readonly IMediaEncoder _mediaEncoder;
+        private readonly VideoProbeCache _videoCache;
 
         private readonly TimeSpan _timeout = TimeSpan.FromMinutes(5);
 
@@ -40,8 +41,9 @@ namespace TVHeadEnd
         private readonly AccessTicketHandler _channelTicketHandler;
 
         private readonly ILogger<LiveTvService> _logger;
+        private volatile IReadOnlyDictionary<string, string> _channelIcons = new Dictionary<string, string>();
 
-        public LiveTvService(ILoggerFactory loggerFactory, IMediaEncoder mediaEncoder, HTSConnectionHandler connectionHandler)
+        public LiveTvService(ILoggerFactory loggerFactory, IMediaEncoder mediaEncoder, HTSConnectionHandler connectionHandler, IMemoryCache videoCache)
         {
             // System.Diagnostics.StackTrace t = new System.Diagnostics.StackTrace();
             _logger = loggerFactory.CreateLogger<LiveTvService>();
@@ -53,11 +55,12 @@ namespace TVHeadEnd
                 var lifeSpan = TimeSpan.FromSeconds(15);       // Revalidate tickets every 15 seconds
                 var requestTimeout = TimeSpan.FromSeconds(10); // First request retry after 10 seconds
                 var retries = 2;                               // Number of times to retry getting tickets
-                _channelTicketHandler = new AccessTicketHandler(loggerFactory, _htsConnectionHandler, requestTimeout, retries, lifeSpan, Channel);
+                _channelTicketHandler = new AccessTicketHandler(loggerFactory, _htsConnectionHandler.RequestAsync, requestTimeout, retries, lifeSpan, Channel);
             }
 
             // Added for stream probing
             _mediaEncoder = mediaEncoder;
+            _videoCache = new VideoProbeCache(videoCache);
         }
 
         public DateTime LastRecordingChange { get; private set; } = DateTime.MinValue;
@@ -85,16 +88,8 @@ namespace TVHeadEnd
             deleteAutorecMessage.Method = "deleteAutorecEntry";
             deleteAutorecMessage.PutField("id", timerId);
 
-            TaskWithTimeoutRunner<HTSMessage> twtr = new TaskWithTimeoutRunner<HTSMessage>(_timeout);
-            TaskWithTimeoutResult<HTSMessage> twtRes = await twtr.RunWithTimeout(Task.Run(
-                () =>
-                {
-                    LoopBackResponseHandler lbrh = new LoopBackResponseHandler();
-                    _htsConnectionHandler.SendMessage(deleteAutorecMessage, lbrh);
-                    LastRecordingChange = DateTime.UtcNow;
-                    return lbrh.GetResponse();
-                },
-                cancellationToken)).ConfigureAwait(false);
+            var twtRes = await _htsConnectionHandler.RequestAsync(deleteAutorecMessage, _timeout, cancellationToken).ConfigureAwait(false);
+            LastRecordingChange = DateTime.UtcNow;
 
             if (twtRes.HasTimeout)
             {
@@ -131,16 +126,8 @@ namespace TVHeadEnd
             cancelTimerMessage.Method = "cancelDvrEntry";
             cancelTimerMessage.PutField("id", timerId);
 
-            TaskWithTimeoutRunner<HTSMessage> twtr = new TaskWithTimeoutRunner<HTSMessage>(_timeout);
-            TaskWithTimeoutResult<HTSMessage> twtRes = await twtr.RunWithTimeout(Task.Run(
-                () =>
-                {
-                    LoopBackResponseHandler lbrh = new LoopBackResponseHandler();
-                    _htsConnectionHandler.SendMessage(cancelTimerMessage, lbrh);
-                    LastRecordingChange = DateTime.UtcNow;
-                    return lbrh.GetResponse();
-                },
-                cancellationToken)).ConfigureAwait(false);
+            var twtRes = await _htsConnectionHandler.RequestAsync(cancelTimerMessage, _timeout, cancellationToken).ConfigureAwait(false);
+            LastRecordingChange = DateTime.UtcNow;
 
             if (twtRes.HasTimeout)
             {
@@ -164,15 +151,11 @@ namespace TVHeadEnd
             }
         }
 
-        public async Task CloseLiveStream(string id, CancellationToken cancellationToken)
+        public Task CloseLiveStream(string id, CancellationToken cancellationToken)
         {
-            await Task.Run(
-                () =>
-                {
-                    _logger.LogDebug("LiveTvService.CloseLiveStream: closed stream for subscriptionId: {Id}", id);
-                    return id;
-                },
-                cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            _logger.LogDebug("Closed stream for subscription {Id}", id);
+            return Task.CompletedTask;
         }
 
         public async Task CreateSeriesTimerAsync(SeriesTimerInfo info, CancellationToken cancellationToken)
@@ -248,16 +231,8 @@ namespace TVHeadEnd
         /// <returns>A task representing the operation.</returns>
         private async Task SendAutorecMessage(HTSMessage message, string caller, CancellationToken cancellationToken)
         {
-            TaskWithTimeoutRunner<HTSMessage> twtr = new TaskWithTimeoutRunner<HTSMessage>(_timeout);
-            TaskWithTimeoutResult<HTSMessage> twtRes = await twtr.RunWithTimeout(Task.Run(
-                () =>
-                {
-                    LoopBackResponseHandler lbrh = new LoopBackResponseHandler();
-                    _htsConnectionHandler.SendMessage(message, lbrh);
-                    LastRecordingChange = DateTime.UtcNow;
-                    return lbrh.GetResponse();
-                },
-                cancellationToken)).ConfigureAwait(false);
+            var twtRes = await _htsConnectionHandler.RequestAsync(message, _timeout, cancellationToken).ConfigureAwait(false);
+            LastRecordingChange = DateTime.UtcNow;
 
             if (twtRes.HasTimeout)
             {
@@ -303,15 +278,8 @@ namespace TVHeadEnd
             createTimerMessage.PutField("title", info.Name);
             createTimerMessage.PutField("creator", Plugin.Instance.Configuration.Username);
 
-            TaskWithTimeoutRunner<HTSMessage> twtr = new TaskWithTimeoutRunner<HTSMessage>(_timeout);
-            TaskWithTimeoutResult<HTSMessage> twtRes = await twtr.RunWithTimeout(Task.Run(
-                () =>
-                {
-                    LoopBackResponseHandler lbrh = new LoopBackResponseHandler();
-                    _htsConnectionHandler.SendMessage(createTimerMessage, lbrh);
-                    return lbrh.GetResponse();
-                },
-                cancellationToken)).ConfigureAwait(false);
+            var twtRes = await _htsConnectionHandler.RequestAsync(createTimerMessage, _timeout, cancellationToken).ConfigureAwait(false);
+            LastRecordingChange = DateTime.UtcNow;
 
             if (twtRes.HasTimeout)
             {
@@ -348,16 +316,8 @@ namespace TVHeadEnd
             deleteRecordingMessage.Method = "deleteDvrEntry";
             deleteRecordingMessage.PutField("id", recordingId);
 
-            TaskWithTimeoutRunner<HTSMessage> twtr = new TaskWithTimeoutRunner<HTSMessage>(_timeout);
-            TaskWithTimeoutResult<HTSMessage> twtRes = await twtr.RunWithTimeout(Task.Run(
-                () =>
-                {
-                    LoopBackResponseHandler lbrh = new LoopBackResponseHandler();
-                    _htsConnectionHandler.SendMessage(deleteRecordingMessage, lbrh);
-                    LastRecordingChange = DateTime.UtcNow;
-                    return lbrh.GetResponse();
-                },
-                cancellationToken)).ConfigureAwait(false);
+            var twtRes = await _htsConnectionHandler.RequestAsync(deleteRecordingMessage, _timeout, cancellationToken).ConfigureAwait(false);
+            LastRecordingChange = DateTime.UtcNow;
 
             if (twtRes.HasTimeout)
             {
@@ -390,33 +350,23 @@ namespace TVHeadEnd
                 return new List<ChannelInfo>();
             }
 
-            TaskWithTimeoutRunner<IEnumerable<ChannelInfo>> twtr = new TaskWithTimeoutRunner<IEnumerable<ChannelInfo>>(_timeout);
-            TaskWithTimeoutResult<IEnumerable<ChannelInfo>> twtRes = await
-                twtr.RunWithTimeout(_htsConnectionHandler.BuildChannelInfos(cancellationToken)).ConfigureAwait(false);
-
-            if (twtRes.HasTimeout)
-            {
-                return new List<ChannelInfo>();
-            }
-
-            var list = twtRes.Result.ToList();
-
-            foreach (var channel in list)
-            {
-                if (string.IsNullOrEmpty(channel.ImageUrl))
-                {
-                    channel.ImageUrl = _htsConnectionHandler.GetChannelImageUrl(channel.Id);
-                }
-            }
-
-            return list;
+            var channels = _htsConnectionHandler.BuildChannelInfos(cancellationToken);
+            await _htsConnectionHandler.PopulateChannelIconsAsync(channels, cancellationToken).ConfigureAwait(false);
+            // Publish one complete snapshot so parallel guide queries can share local files.
+            _channelIcons = channels
+                .Where(channel => !string.IsNullOrEmpty(channel.ImagePath))
+                .ToDictionary(channel => channel.Id, channel => channel.ImagePath!, StringComparer.Ordinal);
+            return channels;
         }
 
         public async Task<MediaSourceInfo> GetChannelStream(string channelId, string streamId, CancellationToken cancellationToken)
         {
-            var ticket = await _channelTicketHandler.GetTicket(channelId, cancellationToken).ConfigureAwait(false);
+            bool fast = Plugin.Instance.Configuration.FastChannelSwitching;
+            bool multiTrack = _htsConnectionHandler.GetEnableSubsMaudios();
+            bool copy = Plugin.Instance.Configuration.EnableVideoCopy && !_htsConnectionHandler.GetForceDeinterlace();
+            var video = copy && !multiTrack ? await _videoCache.GetAsync(channelId, DetectVideoAsync, cancellationToken).ConfigureAwait(false) : null;
 
-            if (_htsConnectionHandler.GetEnableSubsMaudios())
+            if (multiTrack)
             {
                 _logger.LogInformation("LiveTvService.GetChannelStream: support for live TV subtitles and multiple audio tracks is enabled");
 
@@ -424,12 +374,8 @@ namespace TVHeadEnd
 
                 livetvasset.Id = channelId;
 
-                // Use HTTP basic auth in HTTP header instead of TVH ticketing system for authentication to allow the users to switch subs or audio tracks at any time
-                livetvasset.Path = _htsConnectionHandler.GetHttpBaseUrl() + ticket.Path;
                 livetvasset.Protocol = MediaProtocol.Http;
-                livetvasset.RequiredHttpHeaders = _htsConnectionHandler.GetHeaders();
-                livetvasset.AnalyzeDurationMs = 2000;
-                livetvasset.SupportsDirectStream = false;
+                ConfigureSwitching(livetvasset, fast, _htsConnectionHandler.GetForceDeinterlace());
                 livetvasset.RequiresClosing = true;
                 livetvasset.SupportsProbing = false;
                 livetvasset.Container = "mpegts";
@@ -437,37 +383,45 @@ namespace TVHeadEnd
                 livetvasset.IsInfiniteStream = true;
 
                 // Probe the asset stream to determine available sub-streams
-                string livetvasset_probeUrl = string.Empty + livetvasset.Path;
-                string livetvasset_source = "LiveTV";
-                await ProbeStream(livetvasset, livetvasset_probeUrl, livetvasset_source, cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    await ProbeStream(livetvasset, channelId, cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (fast && ex is not OperationCanceledException && !cancellationToken.IsCancellationRequested)
+                {
+                    _logger.LogWarning("Short live TV probe failed ({Error}). Retrying with standard analysis", ex.GetType().Name);
+                    ConfigureSwitching(livetvasset, false, false);
+                    await ProbeStream(livetvasset, channelId, cancellationToken).ConfigureAwait(false);
+                }
 
                 // If enabled, force video deinterlacing for channels
                 if (_htsConnectionHandler.GetForceDeinterlace())
                 {
+                    livetvasset.SupportsDirectStream = false;
+
                     _logger.LogInformation("LiveTvService.GetChannelStream: force video deinterlacing for all channels and recordings is enabled");
 
                     foreach (MediaStream i in livetvasset.MediaStreams)
                     {
-                        if (i.Type == MediaStreamType.Video && i.IsInterlaced == false)
+                        if (i.Type == MediaStreamType.Video)
                         {
                             i.IsInterlaced = true;
                         }
-
-                        i.RealFrameRate = 50.0F;
                     }
                 }
 
+                var playbackTicket = await _channelTicketHandler.GetTicket(channelId, cancellationToken).ConfigureAwait(false);
+                livetvasset.Path = _htsConnectionHandler.GetPlaybackUrl(playbackTicket);
                 return livetvasset;
             }
             else
             {
-                return new MediaSourceInfo
+                var ticket = await _channelTicketHandler.GetTicket(channelId, cancellationToken).ConfigureAwait(false);
+                var source = new MediaSourceInfo
                 {
                     Id = channelId,
-                    Path = _htsConnectionHandler.GetHttpBaseUrl() + ticket.Url,
+                    Path = _htsConnectionHandler.GetPlaybackUrl(ticket),
                     Protocol = MediaProtocol.Http,
-                    AnalyzeDurationMs = 2000,
-                    SupportsDirectStream = false,
                     SupportsProbing = false,
                     Container = "mpegts",
                     MediaStreams = new List<MediaStream>
@@ -489,13 +443,97 @@ namespace TVHeadEnd
                         }
                     }
                 };
+                ConfigureSwitching(source, fast, _htsConnectionHandler.GetForceDeinterlace());
+                if (video != null)
+                {
+                    ApplyVideoFormat(source, video);
+                }
+
+                return source;
             }
         }
 
-        private async Task ProbeStream(MediaSourceInfo mediaSourceInfo, string probeUrl, string source, CancellationToken cancellationToken)
+        private async Task<MediaStream?> DetectVideoAsync(string channelId, CancellationToken cancellationToken)
         {
-            _logger.LogInformation("Probe stream for {Source}", source);
-            _logger.LogInformation("Probe URL: {ProbeUrl}", probeUrl);
+            try
+            {
+                var ticket = await _channelTicketHandler.GetProbeTicket(channelId, cancellationToken).ConfigureAwait(false);
+                var request = new MediaInfoRequest
+                {
+                    MediaType = MediaBrowser.Model.Dlna.DlnaProfileType.Video,
+                    MediaSource = new MediaSourceInfo
+                    {
+                        Id = channelId,
+                        Path = _htsConnectionHandler.GetPlaybackUrl(ticket),
+                        Protocol = MediaProtocol.Http,
+                        Container = "mpegts",
+                        AnalyzeDurationMs = 1000,
+                        IsInfiniteStream = true
+                    },
+                    ExtractChapters = false
+                };
+                var info = await _mediaEncoder.GetMediaInfo(request, cancellationToken).ConfigureAwait(false);
+                return info?.MediaStreams.FirstOrDefault(stream => stream.Type == MediaStreamType.Video);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning("Video format check for channel {Channel} failed ({Error}). Using normal playback", channelId, ex.GetType().Name);
+                return null;
+            }
+        }
+
+        internal static void ApplyVideoFormat(MediaSourceInfo source, MediaStream video)
+        {
+            if (!string.Equals(video.Codec, "h264", StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            // Preserve interlace and profile restrictions. Jellyfin decides whether the client can copy.
+            var target = source.MediaStreams.First(stream => stream.Type == MediaStreamType.Video);
+            target.Codec = video.Codec;
+            target.Profile = video.Profile;
+            target.Level = video.Level;
+            target.Width = video.Width;
+            target.Height = video.Height;
+            target.BitDepth = video.BitDepth;
+            target.PixelFormat = video.PixelFormat;
+            target.BitRate = video.BitRate;
+            target.RealFrameRate = video.RealFrameRate;
+            target.AverageFrameRate = video.AverageFrameRate;
+            target.IsInterlaced = video.IsInterlaced;
+            target.IsAVC = video.IsAVC;
+            target.IsAnamorphic = video.IsAnamorphic;
+
+            // Register a live stream so Jellyfin can copy broadcasts with no declared bitrate.
+            source.RequiresOpening = true;
+            source.RequiresClosing = true;
+            source.IsInfiniteStream = true;
+            source.SupportsDirectStream = true;
+        }
+
+        internal static void ConfigureSwitching(MediaSourceInfo source, bool fast, bool forceDeinterlace)
+        {
+            source.AnalyzeDurationMs = fast ? 500 : 2000;
+            source.SupportsDirectStream = fast && !forceDeinterlace;
+            if (fast && !forceDeinterlace && source.MediaStreams != null)
+            {
+                // In ticket mode TVHeadend supplies no measured frame rate.
+                // Keep actual stream details when they are available.
+                foreach (var stream in source.MediaStreams)
+                {
+                    if (stream.Type == MediaStreamType.Video && stream.Index == -1 && string.IsNullOrEmpty(stream.Codec))
+                    {
+                        stream.RealFrameRate = null;
+                    }
+                }
+            }
+        }
+
+        private async Task ProbeStream(MediaSourceInfo mediaSourceInfo, string channelId, CancellationToken cancellationToken)
+        {
+            var probeTicket = await _channelTicketHandler.GetProbeTicket(channelId, cancellationToken).ConfigureAwait(false);
+            mediaSourceInfo.Path = _htsConnectionHandler.GetPlaybackUrl(probeTicket);
 
             MediaInfoRequest req = new MediaInfoRequest
             {
@@ -508,6 +546,11 @@ namespace TVHeadEnd
             Stopwatch stopWatch = new Stopwatch();
             stopWatch.Start();
             MediaInfo info = await _mediaEncoder.GetMediaInfo(req, cancellationToken).ConfigureAwait(false);
+            if (mediaSourceInfo.AnalyzeDurationMs == 500 && (info == null || info.MediaStreams.Count == 0))
+            {
+                throw new InvalidOperationException("The short probe returned no tracks");
+            }
+
             stopWatch.Stop();
             TimeSpan ts = stopWatch.Elapsed;
             string elapsedTime = $"{ts.Hours:00}:{ts.Minutes:00}:{ts.Seconds:00}.{ts.Milliseconds / 10:00}";
@@ -580,12 +623,17 @@ namespace TVHeadEnd
             }
             else
             {
-                _logger.LogError("Cannot probe {Source} stream", source);
+                _logger.LogError("Cannot probe live TV channel {Id}", channelId);
             }
         }
 
         private void LogMediaStreamList(IReadOnlyList<MediaStream> theList, string prefix)
         {
+            if (!_logger.IsEnabled(LogLevel.Debug))
+            {
+                return;
+            }
+
             foreach (MediaStream i in theList)
             {
                 LogMediaStream(i, prefix);
@@ -604,7 +652,6 @@ namespace TVHeadEnd
             _logger.LogDebug("{Prefix}CodecTag                {CodecTag}", prefix, ms.CodecTag); // Object
             _logger.LogDebug("{Prefix}Comment                 {Comment}", prefix, ms.Comment);
             _logger.LogDebug("{Prefix}DeliveryMethod          {DeliveryMethod}", prefix, ms.DeliveryMethod); // Object
-            _logger.LogDebug("{Prefix}DeliveryUrl             {DeliveryUrl}", prefix, ms.DeliveryUrl);
             // _logger.LogDebug("{Prefix}ExternalId              {ExternalId}", prefix, ms.ExternalId);
             _logger.LogDebug("{Prefix}Height                  {Height}", prefix, ms.Height);
             _logger.LogDebug("{Prefix}Index                   {Index}", prefix, ms.Index);
@@ -618,7 +665,6 @@ namespace TVHeadEnd
             _logger.LogDebug("{Prefix}Language                {Language}", prefix, ms.Language);
             _logger.LogDebug("{Prefix}Level                   {Level}", prefix, ms.Level);
             _logger.LogDebug("{Prefix}PacketLength            {PacketLength}", prefix, ms.PacketLength);
-            _logger.LogDebug("{Prefix}Path                    {Path}", prefix, ms.Path);
             _logger.LogDebug("{Prefix}PixelFormat             {PixelFormat}", prefix, ms.PixelFormat);
             _logger.LogDebug("{Prefix}Profile                 {Profile}", prefix, ms.Profile);
             _logger.LogDebug("{Prefix}RealFrameRate           {RealFrameRate}", prefix, ms.RealFrameRate);
@@ -637,21 +683,17 @@ namespace TVHeadEnd
             return [source];
         }
 
-        public async Task<SeriesTimerInfo> GetNewTimerDefaultsAsync(CancellationToken cancellationToken, ProgramInfo? program = null)
+        public Task<SeriesTimerInfo> GetNewTimerDefaultsAsync(CancellationToken cancellationToken, ProgramInfo? program = null)
         {
-            return await Task.Run(
-                () =>
-                {
-                    return new SeriesTimerInfo
-                    {
-                        PrePaddingSeconds = Plugin.Instance.Configuration.Pre_Padding,
-                        PostPaddingSeconds = Plugin.Instance.Configuration.Post_Padding,
-                        RecordAnyChannel = true,
-                        RecordAnyTime = true,
-                        RecordNewOnly = false
-                    };
-                },
-                cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.FromResult(new SeriesTimerInfo
+            {
+                PrePaddingSeconds = Plugin.Instance.Configuration.Pre_Padding,
+                PostPaddingSeconds = Plugin.Instance.Configuration.Post_Padding,
+                RecordAnyChannel = true,
+                RecordAnyTime = true,
+                RecordNewOnly = false
+            });
         }
 
         public async Task<IEnumerable<ProgramInfo>> GetProgramsAsync(string channelId, DateTime startDateUtc, DateTime endDateUtc, CancellationToken cancellationToken)
@@ -665,17 +707,11 @@ namespace TVHeadEnd
 
             GetEventsResponseHandler currGetEventsResponseHandler = new GetEventsResponseHandler(startDateUtc, endDateUtc, _logger, cancellationToken);
 
-            HTSMessage queryEvents = new HTSMessage();
-            queryEvents.Method = "getEvents";
-            queryEvents.PutField("channelId", Convert.ToInt32(channelId, CultureInfo.InvariantCulture));
-            queryEvents.PutField("maxTime", ((DateTimeOffset)endDateUtc).ToUnixTimeSeconds());
-            _htsConnectionHandler.SendMessage(queryEvents, currGetEventsResponseHandler);
-
-            _logger.LogDebug("LiveTvService.GetProgramsAsync: ask TVH for events of channel '{Chanid}'", channelId);
-
-            TaskWithTimeoutRunner<IEnumerable<ProgramInfo>> twtr = new TaskWithTimeoutRunner<IEnumerable<ProgramInfo>>(_timeout);
-            TaskWithTimeoutResult<IEnumerable<ProgramInfo>> twtRes = await
-                twtr.RunWithTimeout(currGetEventsResponseHandler.GetEvents(channelId, cancellationToken)).ConfigureAwait(false);
+            var twtRes = await _htsConnectionHandler.GetEventsAsync(
+                Convert.ToInt32(channelId, CultureInfo.InvariantCulture),
+                ((DateTimeOffset)endDateUtc).ToUnixTimeSeconds(),
+                _timeout,
+                cancellationToken).ConfigureAwait(false);
 
             if (twtRes.HasTimeout)
             {
@@ -683,17 +719,31 @@ namespace TVHeadEnd
                 return new List<ProgramInfo>();
             }
 
-            var programs = twtRes.Result.ToList();
+            var programs = currGetEventsResponseHandler.GetEvents(twtRes.Result);
 
-            // From HTSP v34 on the server sends imagecache references relative to the web root
-            // instead of absolute URLs, so they have to be resolved against the TVH endpoint.
+            _channelIcons.TryGetValue(channelId, out var icon);
+            if (!System.IO.File.Exists(icon))
+            {
+                icon = null;
+            }
+
             foreach (var program in programs)
             {
                 program.ImageUrl = _htsConnectionHandler.ResolveImageUrl(program.ImageUrl);
-                program.HasImage = !string.IsNullOrEmpty(program.ImageUrl);
+                ApplyProgramIcon(program, icon);
             }
 
             return programs;
+        }
+
+        internal static void ApplyProgramIcon(ProgramInfo program, string? icon)
+        {
+            if (string.IsNullOrWhiteSpace(program.ImageUrl) && string.IsNullOrWhiteSpace(program.ImagePath))
+            {
+                program.ImagePath = icon;
+            }
+
+            program.HasImage = !string.IsNullOrWhiteSpace(program.ImagePath) || !string.IsNullOrWhiteSpace(program.ImageUrl);
         }
 
         public async Task<IEnumerable<SeriesTimerInfo>> GetSeriesTimersAsync(CancellationToken cancellationToken)
@@ -705,16 +755,7 @@ namespace TVHeadEnd
                 return new List<SeriesTimerInfo>();
             }
 
-            TaskWithTimeoutRunner<IEnumerable<SeriesTimerInfo>> twtr = new TaskWithTimeoutRunner<IEnumerable<SeriesTimerInfo>>(_timeout);
-            TaskWithTimeoutResult<IEnumerable<SeriesTimerInfo>> twtRes = await
-                twtr.RunWithTimeout(_htsConnectionHandler.BuildAutorecInfos(cancellationToken)).ConfigureAwait(false);
-
-            if (twtRes.HasTimeout)
-            {
-                return new List<SeriesTimerInfo>();
-            }
-
-            return twtRes.Result;
+            return _htsConnectionHandler.BuildAutorecInfos(cancellationToken);
         }
 
         public async Task<IEnumerable<TimerInfo>> GetTimersAsync(CancellationToken cancellationToken)
@@ -728,16 +769,7 @@ namespace TVHeadEnd
                 return new List<TimerInfo>();
             }
 
-            TaskWithTimeoutRunner<IEnumerable<TimerInfo>> twtr = new TaskWithTimeoutRunner<IEnumerable<TimerInfo>>(_timeout);
-            TaskWithTimeoutResult<IEnumerable<TimerInfo>> twtRes = await
-                twtr.RunWithTimeout(_htsConnectionHandler.BuildPendingTimersInfos(cancellationToken)).ConfigureAwait(false);
-
-            if (twtRes.HasTimeout)
-            {
-                return new List<TimerInfo>();
-            }
-
-            return twtRes.Result;
+            return _htsConnectionHandler.BuildPendingTimersInfos(cancellationToken);
         }
 
         public Task ResetTuner(string id, CancellationToken cancellationToken)
@@ -779,14 +811,8 @@ namespace TVHeadEnd
             updateTimerMessage.PutField("startExtra", (long)(updatedTimer.PrePaddingSeconds / 60));
             updateTimerMessage.PutField("stopExtra", (long)(updatedTimer.PostPaddingSeconds / 60));
 
-            TaskWithTimeoutRunner<HTSMessage> twtr = new TaskWithTimeoutRunner<HTSMessage>(_timeout);
-            TaskWithTimeoutResult<HTSMessage> twtRes = await twtr.RunWithTimeout(Task.Run(() =>
-            {
-                LoopBackResponseHandler lbrh = new LoopBackResponseHandler();
-                _htsConnectionHandler.SendMessage(updateTimerMessage, lbrh);
-                LastRecordingChange = DateTime.UtcNow;
-                return lbrh.GetResponse();
-            })).ConfigureAwait(false);
+            var twtRes = await _htsConnectionHandler.RequestAsync(updateTimerMessage, _timeout, cancellationToken).ConfigureAwait(false);
+            LastRecordingChange = DateTime.UtcNow;
 
             if (twtRes.HasTimeout)
             {
@@ -816,7 +842,7 @@ namespace TVHeadEnd
 
         private Task<int> WaitForInitialLoadTask(CancellationToken cancellationToken)
         {
-            return Task.Run(() => _htsConnectionHandler.WaitForInitialLoad(cancellationToken), cancellationToken);
+            return _htsConnectionHandler.WaitForInitialLoad(cancellationToken);
         }
     }
 }

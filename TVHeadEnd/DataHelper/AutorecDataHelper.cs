@@ -1,7 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
-using System.Threading.Tasks;
 using MediaBrowser.Controller.LiveTv;
 using Microsoft.Extensions.Logging;
 using TVHeadEnd.HTSP;
@@ -21,7 +21,7 @@ namespace TVHeadEnd.DataHelper
 
         public void AutorecEntryAdd(HTSMessage message)
         {
-            string? id = message.GetString("id");
+            string? id = message.GetString("id", null);
             if (id == null)
             {
                 _logger.LogDebug("[TVHclient] AutorecDataHelper: entry without an id - skipping");
@@ -42,7 +42,7 @@ namespace TVHeadEnd.DataHelper
 
         public void AutorecEntryUpdate(HTSMessage message)
         {
-            string? id = message.GetString("id");
+            string? id = message.GetString("id", null);
             if (id == null)
             {
                 _logger.LogDebug("[TVHclient] AutorecDataHelper: entry without an id - skipping");
@@ -57,21 +57,13 @@ namespace TVHeadEnd.DataHelper
                     return;
                 }
 
-                foreach (KeyValuePair<string, object> entry in message)
-                {
-                    if (oldMessage.ContainsField(entry.Key))
-                    {
-                        oldMessage.RemoveField(entry.Key);
-                    }
-
-                    oldMessage.PutField(entry.Key, entry.Value);
-                }
+                _data[id] = oldMessage.Merge(message);
             }
         }
 
         public void AutorecEntryDelete(HTSMessage message)
         {
-            string? id = message.GetString("id");
+            string? id = message.GetString("id", null);
             if (id == null)
             {
                 _logger.LogDebug("[TVHclient] AutorecDataHelper: entry without an id - skipping");
@@ -84,169 +76,165 @@ namespace TVHeadEnd.DataHelper
             }
         }
 
-        public Task<IEnumerable<SeriesTimerInfo>> BuildAutorecInfos(CancellationToken cancellationToken)
+        public IEnumerable<SeriesTimerInfo> BuildAutorecInfos(CancellationToken cancellationToken)
         {
-            return Task.Run<IEnumerable<SeriesTimerInfo>>(() =>
+            KeyValuePair<string, HTSMessage>[] snapshot;
+            lock (_data)
             {
-                lock (_data)
+                snapshot = _data.ToArray();
+            }
+
+            List<SeriesTimerInfo> result = new List<SeriesTimerInfo>();
+
+            foreach (KeyValuePair<string, HTSMessage> entry in snapshot)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                HTSMessage m = entry.Value;
+                SeriesTimerInfo sti = new SeriesTimerInfo();
+
+                try
                 {
-                    List<SeriesTimerInfo> result = new List<SeriesTimerInfo>();
-
-                    foreach (KeyValuePair<string, HTSMessage> entry in _data)
+                    if (m.ContainsField("id"))
                     {
-                        if (cancellationToken.IsCancellationRequested)
-                        {
-                            _logger.LogDebug("[TVHclient] AutorecDataHelper.buildAutorecInfos: call cancelled - returning partial list");
-                            return result;
-                        }
-
-                        HTSMessage m = entry.Value;
-                        SeriesTimerInfo sti = new SeriesTimerInfo();
-
-                        try
-                        {
-                            if (m.ContainsField("id"))
-                            {
-                                sti.Id = m.GetString("id");
-                            }
-                        }
-                        catch (InvalidCastException)
-                        {
-                        }
-
-                        try
-                        {
-                            if (m.ContainsField("daysOfWeek"))
-                            {
-                                int daysOfWeek = m.GetInt("daysOfWeek");
-                                sti.Days = GetDayOfWeekListFromInt(daysOfWeek);
-                            }
-                        }
-                        catch (InvalidCastException)
-                        {
-                        }
-
-                        sti.StartDate = DateTime.Now.ToUniversalTime();
-
-                        try
-                        {
-                            if (m.ContainsField("retention"))
-                            {
-                                int retentionInDays = m.GetInt("retention");
-                                DateTime now = DateTime.UtcNow;
-                                double maximumRetentionDays = (DateTime.MaxValue - now).TotalDays;
-
-                                if (retentionInDays < 0 || retentionInDays > maximumRetentionDays)
-                                {
-                                    _logger.LogWarning(
-                                        "[TVHclient] AutorecDataHelper.buildAutorecInfos: retention value '{Days}' is outside the supported date range; using 365 days",
-                                        retentionInDays);
-
-                                    sti.EndDate = now.AddDays(365);
-                                }
-                                else
-                                {
-                                    sti.EndDate = now.AddDays(retentionInDays);
-                                }
-                            }
-                        }
-                        catch (Exception e)
-                        {
-                            _logger.LogError(e, "[TVHclient] AutorecDataHelper.buildAutorecInfos: exception during 'EndDate' calculation. HTSMessage: {M}", m.ToString());
-                        }
-
-                        try
-                        {
-                            if (m.ContainsField("channel"))
-                            {
-                                sti.ChannelId = string.Empty + m.GetInt("channel");
-                            }
-                        }
-                        catch (InvalidCastException)
-                        {
-                        }
-
-                        try
-                        {
-                            if (m.ContainsField("startExtra"))
-                            {
-                                sti.PrePaddingSeconds = (int)m.GetLong("startExtra") * 60;
-                                sti.IsPrePaddingRequired = true;
-                            }
-                        }
-                        catch (InvalidCastException)
-                        {
-                        }
-
-                        try
-                        {
-                            if (m.ContainsField("stopExtra"))
-                            {
-                                sti.PostPaddingSeconds = (int)m.GetLong("stopExtra") * 60;
-                                sti.IsPostPaddingRequired = true;
-                            }
-                        }
-                        catch (InvalidCastException)
-                        {
-                        }
-
-                        try
-                        {
-                            if (m.ContainsField("title"))
-                            {
-                                sti.Name = m.GetString("title");
-                            }
-                        }
-                        catch (InvalidCastException)
-                        {
-                        }
-
-                        try
-                        {
-                            if (m.ContainsField("description"))
-                            {
-                                sti.Overview = m.GetString("description");
-                            }
-                        }
-                        catch (InvalidCastException)
-                        {
-                        }
-
-                        try
-                        {
-                            if (m.ContainsField("priority"))
-                            {
-                                sti.Priority = m.GetInt("priority");
-                            }
-                        }
-                        catch (InvalidCastException)
-                        {
-                        }
-
-                        try
-                        {
-                            if (m.ContainsField("title"))
-                            {
-                                sti.SeriesId = m.GetString("title");
-                            }
-                        }
-                        catch (InvalidCastException)
-                        {
-                        }
-
-                        /*
-                                public string ProgramId { get; set; }
-                                public bool RecordAnyChannel { get; set; }
-                                public bool RecordAnyTime { get; set; }
-                                public bool RecordNewOnly { get; set; }
-                         */
-
-                        result.Add(sti);
+                        sti.Id = m.GetString("id");
                     }
-
-                    return result;
                 }
-            });
+                catch (InvalidCastException)
+                {
+                }
+
+                try
+                {
+                    if (m.ContainsField("daysOfWeek"))
+                    {
+                        int daysOfWeek = m.GetInt("daysOfWeek");
+                        sti.Days = GetDayOfWeekListFromInt(daysOfWeek);
+                    }
+                }
+                catch (InvalidCastException)
+                {
+                }
+
+                sti.StartDate = DateTime.Now.ToUniversalTime();
+
+                try
+                {
+                    if (m.ContainsField("retention"))
+                    {
+                        int retentionInDays = m.GetInt("retention");
+                        DateTime now = DateTime.UtcNow;
+                        double maximumRetentionDays = (DateTime.MaxValue - now).TotalDays;
+
+                        if (retentionInDays < 0 || retentionInDays > maximumRetentionDays)
+                        {
+                            _logger.LogWarning(
+                                "[TVHclient] AutorecDataHelper.buildAutorecInfos: retention value '{Days}' is outside the supported date range; using 365 days",
+                                retentionInDays);
+
+                            sti.EndDate = now.AddDays(365);
+                        }
+                        else
+                        {
+                            sti.EndDate = now.AddDays(retentionInDays);
+                        }
+                    }
+                }
+                catch (Exception e)
+                {
+                    _logger.LogError(e, "[TVHclient] AutorecDataHelper.buildAutorecInfos: exception during 'EndDate' calculation. HTSMessage: {M}", m.ToString());
+                }
+
+                try
+                {
+                    if (m.ContainsField("channel"))
+                    {
+                        sti.ChannelId = string.Empty + m.GetInt("channel");
+                    }
+                }
+                catch (InvalidCastException)
+                {
+                }
+
+                try
+                {
+                    if (m.ContainsField("startExtra"))
+                    {
+                        sti.PrePaddingSeconds = (int)m.GetLong("startExtra") * 60;
+                        sti.IsPrePaddingRequired = true;
+                    }
+                }
+                catch (InvalidCastException)
+                {
+                }
+
+                try
+                {
+                    if (m.ContainsField("stopExtra"))
+                    {
+                        sti.PostPaddingSeconds = (int)m.GetLong("stopExtra") * 60;
+                        sti.IsPostPaddingRequired = true;
+                    }
+                }
+                catch (InvalidCastException)
+                {
+                }
+
+                try
+                {
+                    if (m.ContainsField("title"))
+                    {
+                        sti.Name = m.GetString("title");
+                    }
+                }
+                catch (InvalidCastException)
+                {
+                }
+
+                try
+                {
+                    if (m.ContainsField("description"))
+                    {
+                        sti.Overview = m.GetString("description");
+                    }
+                }
+                catch (InvalidCastException)
+                {
+                }
+
+                try
+                {
+                    if (m.ContainsField("priority"))
+                    {
+                        sti.Priority = m.GetInt("priority");
+                    }
+                }
+                catch (InvalidCastException)
+                {
+                }
+
+                try
+                {
+                    if (m.ContainsField("title"))
+                    {
+                        sti.SeriesId = m.GetString("title");
+                    }
+                }
+                catch (InvalidCastException)
+                {
+                }
+
+                /*
+                        public string ProgramId { get; set; }
+                        public bool RecordAnyChannel { get; set; }
+                        public bool RecordAnyTime { get; set; }
+                        public bool RecordNewOnly { get; set; }
+                 */
+
+                result.Add(sti);
+            }
+
+            return result;
         }
 
         private List<DayOfWeek> GetDayOfWeekListFromInt(int daysOfWeek)

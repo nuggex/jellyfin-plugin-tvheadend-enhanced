@@ -187,5 +187,7 @@ namespace TVHeadEnd
         /// </summary>
         /// <value>The date last updated.</value>
         public DateTime DateLastUpdated { get; set; }
+
+        internal MyRecordingInfo Copy() => (MyRecordingInfo)MemberwiseClone();
     }
 }

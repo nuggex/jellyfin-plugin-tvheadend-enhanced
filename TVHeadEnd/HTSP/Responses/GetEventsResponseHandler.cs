@@ -1,26 +1,21 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
-using System.Text;
 using System.Threading;
-using System.Threading.Tasks;
 using MediaBrowser.Controller.LiveTv;
 using Microsoft.Extensions.Logging;
 
 namespace TVHeadEnd.HTSP.Responses
 {
-    public class GetEventsResponseHandler : IHTSResponseHandler
+    public class GetEventsResponseHandler
     {
-        private readonly DateTime _initialDateTimeUTC = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        private static readonly long _minUnixTime = DateTimeOffset.MinValue.ToUnixTimeSeconds();
+        private static readonly long _maxUnixTime = DateTimeOffset.MaxValue.ToUnixTimeSeconds();
 
         private readonly DateTime _startDateTimeUtc;
         private readonly DateTime _endDateTimeUtc;
         private readonly ILogger<LiveTvService> _logger;
         private readonly CancellationToken _cancellationToken;
-
-        private readonly List<ProgramInfo> _result;
-
-        private volatile bool _dataReady;
 
         public GetEventsResponseHandler(DateTime startDateTimeUtc, DateTime endDateTimeUtc, ILogger<LiveTvService> logger, CancellationToken cancellationToken)
         {
@@ -29,83 +24,51 @@ namespace TVHeadEnd.HTSP.Responses
 
             _logger = logger;
             _cancellationToken = cancellationToken;
-
-            _result = new List<ProgramInfo>();
         }
 
-        public void HandleResponse(HTSMessage response)
+        public IEnumerable<ProgramInfo> GetEvents(HTSMessage response)
         {
-            _logger.LogDebug("[TVHclient] GetEventsResponseHandler.handleResponse: received answer from TVH server: {Msg}", response.ToString());
-
+            _cancellationToken.ThrowIfCancellationRequested();
+            var result = new List<ProgramInfo>();
             if (response.ContainsField("events"))
             {
                 IList events = response.GetList("events");
+                result.EnsureCapacity(events.Count);
+                string? channelId = null;
+                int? previousChannel = null;
                 foreach (HTSMessage currEventMessage in events)
                 {
-                    ProgramInfo pi = new ProgramInfo();
-
-                    if (currEventMessage.ContainsField("start"))
+                    _cancellationToken.ThrowIfCancellationRequested();
+                    long start = currEventMessage.GetLong("start", long.MinValue);
+                    long stop = currEventMessage.GetLong("stop", long.MinValue);
+                    if (start < _minUnixTime || stop > _maxUnixTime || stop <= start)
                     {
-                        long currStartTimeUnix = currEventMessage.GetLong("start");
-                        DateTime currentStartDateTimeUTC = _initialDateTimeUTC.AddSeconds(currStartTimeUnix).ToUniversalTime();
-                        int compResult = DateTime.Compare(currentStartDateTimeUTC, _endDateTimeUtc);
-                        if (compResult > 0)
-                        {
-                            _logger.LogDebug(
-                                "[TVHclient] GetEventsResponseHandler.handleResponse: start value of event larger than query stop value - skipping\n"
-                                + "Query start UTC dateTime: {Start}\n"
-                                + "Query end UTC dateTime:   {End}\n"
-                                + "Event start UTC dateTime: {Currstart}\n{Msg}",
-                                _startDateTimeUtc,
-                                _endDateTimeUtc,
-                                currentStartDateTimeUTC,
-                                currEventMessage.ToString());
-                            continue;
-                        }
-
-                        pi.StartDate = currentStartDateTimeUTC;
-                    }
-                    else
-                    {
-                        _logger.LogDebug("[TVHclient] GetEventsResponseHandler.handleResponse: no start value for event - skipping\n{Msg}", currEventMessage.ToString());
                         continue;
                     }
 
-                    if (currEventMessage.ContainsField("stop"))
+                    var startDate = DateTime.UnixEpoch.AddSeconds(start);
+                    var endDate = DateTime.UnixEpoch.AddSeconds(stop);
+                    if (startDate > _endDateTimeUtc || endDate < _startDateTimeUtc)
                     {
-                        long currEndTimeUnix = currEventMessage.GetLong("stop");
-                        DateTime currentEndDateTimeUTC = _initialDateTimeUTC.AddSeconds(currEndTimeUnix).ToUniversalTime();
-                        int compResult = DateTime.Compare(currentEndDateTimeUTC, _startDateTimeUtc);
-                        if (compResult < 0)
-                        {
-                            _logger.LogDebug(
-                                "[TVHclient] GetEventsResponseHandler.handleResponse: stop value of event smaller than query start value - skipping\n"
-                                + "Query start UTC dateTime: {Start}\n"
-                                + "Query end UTC dateTime:   {End}\n"
-                                + "Event start UTC dateTime: {Currend}\n{Msg}",
-                                _startDateTimeUtc,
-                                _endDateTimeUtc,
-                                currentEndDateTimeUTC,
-                                currEventMessage.ToString());
-                            continue;
-                        }
-
-                        pi.EndDate = currentEndDateTimeUTC;
-                    }
-                    else
-                    {
-                        _logger.LogDebug("[TVHclient] GetEventsResponseHandler.handleResponse: no stop value for event - skipping\n{Msg}", currEventMessage.ToString());
                         continue;
                     }
 
+                    var pi = new ProgramInfo { StartDate = startDate, EndDate = endDate };
                     if (currEventMessage.ContainsField("channelId"))
                     {
-                        pi.ChannelId = string.Empty + currEventMessage.GetInt("channelId");
+                        int id = currEventMessage.GetInt("channelId");
+                        if (previousChannel != id)
+                        {
+                            previousChannel = id;
+                            channelId = id.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                        }
+
+                        pi.ChannelId = channelId;
                     }
 
                     if (currEventMessage.ContainsField("eventId"))
                     {
-                        pi.Id = string.Empty + currEventMessage.GetInt("eventId");
+                        pi.Id = currEventMessage.GetLong("eventId").ToString(System.Globalization.CultureInfo.InvariantCulture);
                     }
 
                     if (currEventMessage.ContainsField("serieslinkUri"))
@@ -151,7 +114,10 @@ namespace TVHeadEnd.HTSP.Responses
                     if (currEventMessage.ContainsField("firstAired"))
                     {
                         long firstAiredUtcLong = currEventMessage.GetLong("firstAired");
-                        pi.OriginalAirDate = _initialDateTimeUTC.AddSeconds(firstAiredUtcLong).ToUniversalTime();
+                        if (firstAiredUtcLong >= _minUnixTime && firstAiredUtcLong <= _maxUnixTime)
+                        {
+                            pi.OriginalAirDate = DateTime.UnixEpoch.AddSeconds(firstAiredUtcLong);
+                        }
                     }
 
                     if (currEventMessage.ContainsField("starRating"))
@@ -734,60 +700,12 @@ namespace TVHeadEnd.HTSP.Responses
                     // pi.Audio - MediaBrowser.Model.LiveTv.ProgramAudio
                     // pi.ProductionYear - int
 
-                    _logger.LogDebug("[TVHclient] GetEventsResponseHandler.handleResponse: add event\n Message: {Msg}\n PiInfo: {Msg2}", currEventMessage.ToString(), CreatePiInfo(pi));
-
-                    _result.Add(pi);
+                    result.Add(pi);
                 }
             }
 
-            _dataReady = true;
-        }
-
-        private string CreatePiInfo(ProgramInfo pi)
-        {
-            StringBuilder sb = new StringBuilder();
-            sb.Append("\n<ProgramInfo>\n");
-            sb.Append("  Id:                    " + pi.Id + "\n");
-            sb.Append("  StartDate:             " + pi.StartDate + "\n");
-            sb.Append("  EndDate:               " + pi.EndDate + "\n");
-            sb.Append("  ChannelId:             " + pi.ChannelId + "\n");
-            sb.Append("  Name:                  " + pi.Name + "\n");
-            sb.Append("  Overview:              " + pi.Overview + "\n");
-            sb.Append("  EpisodeTitle:          " + pi.EpisodeTitle + "\n");
-            sb.Append("  OriginalAirDate:       " + pi.OriginalAirDate + "\n");
-            sb.Append("  OfficialRating:        " + pi.OfficialRating + "\n");
-            sb.Append("  HasImage:              " + pi.HasImage + "\n");
-            sb.Append("  ImageUrl:              " + pi.ImageUrl + "\n");
-            sb.Append("  IsMovie:               " + pi.IsMovie + "\n");
-            sb.Append("  IsKids:                " + pi.IsKids + "\n");
-            sb.Append("  IsLive:                " + pi.IsLive + "\n");
-            sb.Append("  IsNews:                " + pi.IsNews + "\n");
-            sb.Append("  IsSports:              " + pi.IsSports + "\n");
-            sb.Append("  Genres:\n");
-            List<string> genres = pi.Genres;
-            foreach (string currGenres in genres)
-            {
-                sb.Append("  --> " + currGenres + "\n");
-            }
-
-            sb.Append('\n');
-
-            return sb.ToString();
-        }
-
-        public Task<IEnumerable<ProgramInfo>> GetEvents(string channelId, CancellationToken cancellationToken)
-        {
-            return Task.Run<IEnumerable<ProgramInfo>>(() =>
-            {
-                while (!_dataReady || cancellationToken.IsCancellationRequested)
-                {
-                    Thread.Sleep(500);
-                }
-
-                // _logger.LogDebug("[TVHclient] GetEventsResponseHandler.GetEvents: channelId={Cid}  / dataReady={Dr}  / cancellationToken.IsCancellationRequested={Cancelreq}",
-                //    channelId, _dataReady, cancellationToken.IsCancellationRequested);
-                return _result;
-            });
+            _logger.LogDebug("Selected {Count} events for the requested guide window", result.Count);
+            return result;
         }
     }
 }

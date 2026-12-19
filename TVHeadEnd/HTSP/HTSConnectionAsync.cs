@@ -1,184 +1,80 @@
 using System;
-using System.Collections.Generic;
-using System.Net;
+using System.Collections.Concurrent;
+using System.IO;
 using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 using TVHeadEnd.Helper;
-using TVHeadEnd.HTSP.Responses;
 
 namespace TVHeadEnd.HTSP
 {
     public sealed class HTSConnectionAsync : IDisposable
     {
-        private readonly object _lock;
         private readonly IHTSConnectionListener _listener;
         private readonly string _clientName;
         private readonly string _clientVersion;
         private readonly ILoggerFactory _loggerFactory;
         private readonly ILogger<HTSConnectionAsync> _logger;
 
-        private readonly ByteList _buffer;
-        private readonly BlockingBuffer<HTSMessage> _receivedMessagesQueue;
-        private readonly BlockingBuffer<HTSMessage> _messagesForSendQueue;
-        private readonly Dictionary<int, IHTSResponseHandler?> _responseHandlers;
-
-        private readonly CancellationTokenSource _receiveHandlerThreadTokenSource;
-        private readonly CancellationTokenSource _messageBuilderThreadTokenSource;
-        private readonly CancellationTokenSource _sendingHandlerThreadTokenSource;
-        private readonly CancellationTokenSource _messageDistributorThreadTokenSource;
-
-        private volatile bool _needsRestart;
-        private volatile bool _connected;
-        private volatile int _seq;
+        private readonly SemaphoreSlim _writer = new(1, 1);
+        private readonly ConcurrentDictionary<int, TaskCompletionSource<HTSMessage>> _pending = new();
+        private readonly TaskCompletionSource _initialLoad = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TcpClient _client = new();
+        private int _stopped;
+        private int _seq;
 
         private int _serverProtocolVersion;
         private string? _servername;
         private string? _serverversion;
         private string? _webRoot;
 
-        private Thread? _receiveHandlerThread;
-        private Thread? _messageBuilderThread;
-        private Thread? _sendingHandlerThread;
-        private Thread? _messageDistributorThread;
-
-        private Socket? _socket;
-
         public HTSConnectionAsync(IHTSConnectionListener listener, string clientName, string clientVersion, ILoggerFactory loggerFactory)
         {
             _loggerFactory = loggerFactory;
             _logger = loggerFactory.CreateLogger<HTSConnectionAsync>();
 
-            _connected = false;
-            _lock = new object();
-
             _listener = listener;
             _clientName = clientName;
             _clientVersion = clientVersion;
-
-            _buffer = new ByteList();
-            _receivedMessagesQueue = new BlockingBuffer<HTSMessage>(int.MaxValue);
-            _messagesForSendQueue = new BlockingBuffer<HTSMessage>(int.MaxValue);
-            _responseHandlers = new Dictionary<int, IHTSResponseHandler?>();
-
-            _receiveHandlerThreadTokenSource = new CancellationTokenSource();
-            _messageBuilderThreadTokenSource = new CancellationTokenSource();
-            _sendingHandlerThreadTokenSource = new CancellationTokenSource();
-            _messageDistributorThreadTokenSource = new CancellationTokenSource();
         }
+
+        internal Task InitialLoad => _initialLoad.Task;
 
         public void Stop()
         {
-            try
-            {
-                if (_receiveHandlerThread != null && _receiveHandlerThread.IsAlive)
-                {
-                    _receiveHandlerThreadTokenSource.Cancel();
-                }
-
-                if (_messageBuilderThread != null && _messageBuilderThread.IsAlive)
-                {
-                    _messageBuilderThreadTokenSource.Cancel();
-                }
-
-                if (_sendingHandlerThread != null && _sendingHandlerThread.IsAlive)
-                {
-                    _sendingHandlerThreadTokenSource.Cancel();
-                }
-
-                if (_messageDistributorThread != null && _messageDistributorThread.IsAlive)
-                {
-                    _messageDistributorThreadTokenSource.Cancel();
-                }
-            }
-            catch
-            {
-            }
-
-            try
-            {
-                if (_socket != null && _socket.Connected)
-                {
-                    _socket.Close();
-                }
-            }
-            catch
-            {
-            }
-
-            _needsRestart = true;
-            _connected = false;
-        }
-
-        public bool NeedsRestart()
-        {
-            return _needsRestart;
-        }
-
-        public void Open(string hostname, int port)
-        {
-            if (_connected)
+            if (Interlocked.Exchange(ref _stopped, 1) != 0)
             {
                 return;
             }
 
-            lock (_lock)
+            _client.Dispose();
+            _initialLoad.TrySetCanceled();
+            foreach (var request in _pending.Values)
             {
-                while (!_connected)
-                {
-                    try
-                    {
-                        // Establish the remote endpoint for the socket.
-                        if (!IPAddress.TryParse(hostname, out IPAddress? ipAddress))
-                        {
-                            // no IP --> ask DNS
-                            IPHostEntry ipHostInfo = Dns.GetHostEntry(hostname);
-                            ipAddress = ipHostInfo.AddressList[0];
-                        }
-
-                        IPEndPoint remoteEP = new IPEndPoint(ipAddress, port);
-
-                        _logger.LogDebug(
-                            "[TVHclient] HTSConnectionAsync.Open: IPEndPoint = '{IP}'; AddressFamily = '{AF}'",
-                            remoteEP.ToString(),
-                            ipAddress.AddressFamily);
-
-                        // Create a TCP/IP socket.
-                        _socket = new Socket(ipAddress.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
-
-                        // connect to server
-                        _socket.Connect(remoteEP);
-
-                        _connected = true;
-                        _logger.LogDebug("[TVHclient] HTSConnectionAsync.Open: socket connected");
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogError(ex, "[TVHclient] HTSConnectionAsync.Open: exception caught");
-
-                        Thread.Sleep(2000);
-                    }
-                }
-
-                _receiveHandlerThread = StartBackgroundThread(ReceiveHandler);
-                _messageBuilderThread = StartBackgroundThread(MessageBuilder);
-                _sendingHandlerThread = StartBackgroundThread(SendingHandler);
-                _messageDistributorThread = StartBackgroundThread(MessageDistributor);
+                request.TrySetException(new IOException("HTSP disconnected"));
             }
         }
 
-        private static Thread StartBackgroundThread(ThreadStart threadStart)
+        public bool NeedsRestart() => Volatile.Read(ref _stopped) != 0;
+
+        public async Task OpenAsync(string hostname, int port, CancellationToken cancellationToken)
         {
-            Thread thread = new Thread(threadStart)
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(15));
+            try
             {
-                IsBackground = true
-            };
-            thread.Start();
-            return thread;
+                await _client.ConnectAsync(hostname, port, timeout.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                throw new TimeoutException("Timed out connecting to TVHeadend", ex);
+            }
+
+            _ = ReceiveAsync();
         }
 
-        public bool Authenticate(string username, string password)
+        public async Task<bool> AuthenticateAsync(string username, string password, CancellationToken cancellationToken)
         {
             _logger.LogDebug("[TVHclient] HTSConnectionAsync.authenticate: start");
 
@@ -189,9 +85,7 @@ namespace TVHeadEnd.HTSP
             helloMessage.PutField("htspversion", HTSMessage.HtspVersion);
             helloMessage.PutField("username", username);
 
-            LoopBackResponseHandler loopBackResponseHandler = new LoopBackResponseHandler();
-            SendMessage(helloMessage, loopBackResponseHandler);
-            HTSMessage helloResponse = loopBackResponseHandler.GetResponse();
+            HTSMessage helloResponse = await RequestAsync(helloMessage, TimeSpan.FromSeconds(15), cancellationToken).ConfigureAwait(false);
             if (helloResponse != null)
             {
                 if (helloResponse.ContainsField("htspversion"))
@@ -244,16 +138,19 @@ namespace TVHeadEnd.HTSP
                 authMessage.Method = "authenticate";
                 authMessage.PutField("username", username);
                 authMessage.PutField("digest", digest);
-                SendMessage(authMessage, loopBackResponseHandler);
-                HTSMessage authResponse = loopBackResponseHandler.GetResponse();
+                HTSMessage authResponse = await RequestAsync(authMessage, TimeSpan.FromSeconds(15), cancellationToken).ConfigureAwait(false);
                 if (authResponse != null)
                 {
-                    bool auth = authResponse.GetInt("noaccess", 0) != 1;
+                    bool auth = !authResponse.ContainsField("error") && authResponse.GetInt("noaccess", 0) == 0;
                     if (auth)
                     {
                         HTSMessage enableAsyncMetadataMessage = new HTSMessage();
                         enableAsyncMetadataMessage.Method = "enableAsyncMetadata";
-                        SendMessage(enableAsyncMetadataMessage, null);
+                        var subscription = await RequestAsync(enableAsyncMetadataMessage, TimeSpan.FromSeconds(15), cancellationToken).ConfigureAwait(false);
+                        if (subscription.ContainsField("error") || subscription.GetInt("noaccess", 0) != 0)
+                        {
+                            throw new InvalidOperationException("TVHeadend rejected the metadata subscription");
+                        }
                     }
 
                     _logger.LogDebug("[TVHclient] HTSConnectionAsync.authenticate: authenticated = {M}", auth);
@@ -311,189 +208,112 @@ namespace TVHeadEnd.HTSP
             return _webRoot;
         }
 
-        public void SendMessage(HTSMessage message, IHTSResponseHandler? responseHandler)
+        public async Task<HTSMessage> RequestAsync(HTSMessage message, TimeSpan timeout, CancellationToken cancellationToken)
         {
-            // loop the sequence number
-            if (_seq == int.MaxValue)
+            cancellationToken.ThrowIfCancellationRequested();
+            var completion = new TaskCompletionSource<HTSMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+            int sequence;
+            do
             {
-                _seq = int.MinValue;
+                sequence = Interlocked.Increment(ref _seq);
             }
-            else
+            while (!_pending.TryAdd(sequence, completion));
+
+            try
             {
-                _seq++;
+                if (NeedsRestart())
+                {
+                    throw new IOException("HTSP disconnected");
+                }
+
+                message.PutField("seq", sequence);
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                deadline.CancelAfter(timeout);
+                await WriteAsync(message, deadline.Token).ConfigureAwait(false);
+                return await completion.Task.WaitAsync(deadline.Token).ConfigureAwait(false);
             }
-
-            // housekeeping very old response handlers
-            _responseHandlers.Remove(_seq);
-
-            message.PutField("seq", _seq);
-            _messagesForSendQueue.Enqueue(message);
-            _responseHandlers.Add(_seq, responseHandler);
-        }
-
-        private void SendingHandler()
-        {
-            bool threadOk = true;
-            while (_connected && threadOk)
+            catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
             {
-                if (_sendingHandlerThreadTokenSource.IsCancellationRequested)
-                {
-                    return;
-                }
-
-                try
-                {
-                    HTSMessage message = _messagesForSendQueue.Dequeue();
-                    byte[] data2send = message.BuildBytes();
-                    int bytesSent = _socket!.Send(data2send);
-                    if (bytesSent != data2send.Length)
-                    {
-                        _logger.LogError(
-                            "[TVHclient] HTSConnectionAsync.SendingHandler: sending data not completed\nBytes sent: {Txbytes}\nMessage bytes: " +
-                            "{Msgbytes}\nMessage: {Msg}",
-                            bytesSent,
-                            data2send.Length,
-                            message.ToString());
-                    }
-                }
-                catch (Exception ex)
-                {
-                    threadOk = false;
-                    _logger.LogError(ex, "[TVHclient] HTSConnectionAsync.SendingHandler: exception caught");
-                    if (_listener != null)
-                    {
-                        _listener.OnError(ex);
-                    }
-                    else
-                    {
-                        _logger.LogError(ex, "[TVHclient] HTSConnectionAsync.SendingHandler: exception caught, but no error listener is configured");
-                    }
-                }
+                throw new TimeoutException("HTSP response timed out", ex);
+            }
+            finally
+            {
+                _pending.TryRemove(sequence, out _);
             }
         }
 
-        private void ReceiveHandler()
+        private async Task WriteAsync(HTSMessage message, CancellationToken cancellationToken)
         {
-            bool threadOk = true;
-            byte[] readBuffer = new byte[1024];
-            while (_connected && threadOk)
+            var bytes = message.BuildBytes();
+            await _writer.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
             {
-                if (_receiveHandlerThreadTokenSource.IsCancellationRequested)
-                {
-                    return;
-                }
-
-                try
-                {
-                    int bytesReceived = _socket!.Receive(readBuffer);
-                    if (bytesReceived == 0)
-                    {
-                        Stop();
-                        return;
-                    }
-
-                    _buffer.AppendCount(readBuffer, bytesReceived);
-                }
-                catch (Exception ex)
-                {
-                    threadOk = false;
-                    if (_listener != null)
-                    {
-                        Task.Run(() => _listener.OnError(ex));
-                    }
-                    else
-                    {
-                        _logger.LogError(ex, "[TVHclient] HTSConnectionAsync.ReceiveHandler: exception caught, but no error listener is configured");
-                    }
-                }
+                await _client.GetStream().WriteAsync(bytes, cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                // A partial frame cannot be retried on this stream.
+                Stop();
+                throw;
+            }
+            finally
+            {
+                _writer.Release();
             }
         }
 
-        private void MessageBuilder()
+        private async Task ReceiveAsync()
         {
-            bool threadOk = true;
-            while (_connected && threadOk)
+            var logger = _loggerFactory.CreateLogger<HTSMessage>();
+            try
             {
-                if (_messageBuilderThreadTokenSource.IsCancellationRequested)
+                var stream = _client.GetStream();
+                byte[] header = new byte[4];
+                while (!NeedsRestart())
                 {
-                    return;
-                }
-
-                try
-                {
-                    byte[] lengthInformation = _buffer.GetFromStart(4);
-                    long messageDataLength = HTSMessage.UIntToLong(lengthInformation[0], lengthInformation[1], lengthInformation[2], lengthInformation[3]);
-                    byte[] messageData = _buffer.ExtractFromStart((int)messageDataLength + 4); // should be long !!!
-                    HTSMessage? response = HTSMessage.Parse(messageData, _loggerFactory.CreateLogger<HTSMessage>());
-                    if (response != null)
+                    await stream.ReadExactlyAsync(header).ConfigureAwait(false);
+                    int length = System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(header);
+                    if (length < 0 || length > 128 * 1024 * 1024)
                     {
-                        _receivedMessagesQueue.Enqueue(response);
+                        throw new InvalidDataException("Invalid HTSP frame length");
                     }
-                }
-                catch (Exception ex)
-                {
-                    threadOk = false;
-                    if (_listener != null)
-                    {
-                        _listener.OnError(ex);
-                    }
-                    else
-                    {
-                        _logger.LogError(ex, "[TVHclient] HTSConnectionAsync.MessageBuilder: exception caught, but no error listener is configured");
-                    }
-                }
-            }
-        }
 
-        private void MessageDistributor()
-        {
-            bool threadOk = true;
-            while (_connected && threadOk)
-            {
-                if (_messageDistributorThreadTokenSource.IsCancellationRequested)
-                {
-                    return;
-                }
+                    HTSMessage response;
+                    byte[] data = System.Buffers.ArrayPool<byte>.Shared.Rent(length);
+                    try
+                    {
+                        await stream.ReadExactlyAsync(data.AsMemory(0, length)).ConfigureAwait(false);
+                        response = HTSMessage.ParsePayload(data.AsSpan(0, length), logger);
+                    }
+                    finally
+                    {
+                        System.Buffers.ArrayPool<byte>.Shared.Return(data);
+                    }
 
-                try
-                {
-                    HTSMessage response = _receivedMessagesQueue.Dequeue();
                     if (response.ContainsField("seq"))
                     {
                         int seqNo = response.GetInt("seq");
-                        if (_responseHandlers.TryGetValue(seqNo, out var currHTSResponseHandler))
+                        if (_pending.TryGetValue(seqNo, out var completion))
                         {
-                            if (currHTSResponseHandler != null)
-                            {
-                                _responseHandlers.Remove(seqNo);
-                                currHTSResponseHandler.HandleResponse(response);
-                            }
-                        }
-                        else
-                        {
-                            _logger.LogCritical("[TVHclient] HTSConnectionAsync.MessageDistributor: HTSResponseHandler for seq = '{Seq}' not found", seqNo);
+                            completion.TrySetResult(response);
                         }
                     }
                     else
                     {
-                        // auto update messages
-                        if (_listener != null)
+                        _listener.OnMessage(response);
+                        if (response.Method == "initialSyncCompleted")
                         {
-                            _listener.OnMessage(response);
+                            _initialLoad.TrySetResult();
                         }
                     }
                 }
-                catch (Exception ex)
+            }
+            catch (Exception ex)
+            {
+                if (!NeedsRestart())
                 {
-                    threadOk = false;
-                    if (_listener != null)
-                    {
-                        _listener.OnError(ex);
-                    }
-                    else
-                    {
-                        _logger.LogError(ex, "[TVHclient] HTSConnectionAsync.MessageBuilder: exception caught, but no error listener is configured");
-                    }
+                    Stop();
+                    _listener.OnError(ex);
                 }
             }
         }
@@ -501,12 +321,7 @@ namespace TVHeadEnd.HTSP
         public void Dispose()
         {
             Stop();
-
-            _receiveHandlerThreadTokenSource.Dispose();
-            _messageBuilderThreadTokenSource.Dispose();
-            _sendingHandlerThreadTokenSource.Dispose();
-            _messageDistributorThreadTokenSource.Dispose();
-            _socket?.Dispose();
+            _writer.Dispose();
         }
     }
 }

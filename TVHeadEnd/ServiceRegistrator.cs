@@ -7,7 +7,7 @@ using Microsoft.Extensions.DependencyInjection;
 namespace TVHeadEnd;
 
 /// <summary>
-/// Register LDAP services.
+/// Register TVHeadend services.
 /// </summary>
 public class ServiceRegistrator : IPluginServiceRegistrator
 {

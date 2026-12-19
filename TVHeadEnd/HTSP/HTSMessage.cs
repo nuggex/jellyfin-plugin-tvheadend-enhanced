@@ -1,12 +1,10 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections;
 using System.Collections.Generic;
-using System.Globalization;
 using System.IO;
-using System.Linq;
 using System.Text;
 using Microsoft.Extensions.Logging;
-using TVHeadEnd.Helper;
 
 namespace TVHeadEnd.HTSP
 {
@@ -30,7 +28,6 @@ namespace TVHeadEnd.HTSP
 
         private readonly Dictionary<string, object> _dict;
         private ILogger<HTSMessage>? _logger;
-        private byte[]? _data;
 
         public HTSMessage()
         {
@@ -47,7 +44,6 @@ namespace TVHeadEnd.HTSP
             set
             {
                 _dict["method"] = value;
-                _data = null;
             }
         }
 
@@ -56,14 +52,28 @@ namespace TVHeadEnd.HTSP
             if (value != null)
             {
                 _dict[name] = value;
-                _data = null;
             }
+        }
+
+        internal HTSMessage Merge(HTSMessage update)
+        {
+            var merged = new HTSMessage();
+            foreach (var field in _dict)
+            {
+                merged.PutField(field.Key, field.Value);
+            }
+
+            foreach (var field in update)
+            {
+                merged.PutField(field.Key, field.Value);
+            }
+
+            return merged;
         }
 
         public void RemoveField(string name)
         {
             _dict.Remove(name);
-            _data = null;
         }
 
         public Dictionary<string, object>.Enumerator GetEnumerator()
@@ -124,12 +134,7 @@ namespace TVHeadEnd.HTSP
 
         public string? GetString(string name, string? std)
         {
-            if (!ContainsField(name))
-            {
-                return std;
-            }
-
-            return GetString(name);
+            return _dict.TryGetValue(name, out var value) ? value.ToString() : std;
         }
 
         public string? GetString(string name)
@@ -155,31 +160,10 @@ namespace TVHeadEnd.HTSP
 
         public byte[] BuildBytes()
         {
-            if (_data != null)
-            {
-                return _data;
-            }
-
-            byte[] buf = Array.Empty<byte>();
-
-            // calc data
             byte[] data = SerializeBinary(_dict);
-
-            // calc length
-            int len = data.Length;
-            byte[] tmpByte = new byte[1];
-            tmpByte[0] = unchecked((byte)((len >> 24) & 0xFF));
-            buf = buf.Concat(tmpByte).ToArray();
-            tmpByte[0] = unchecked((byte)((len >> 16) & 0xFF));
-            buf = buf.Concat(tmpByte).ToArray();
-            tmpByte[0] = unchecked((byte)((len >> 8) & 0xFF));
-            buf = buf.Concat(tmpByte).ToArray();
-            tmpByte[0] = unchecked((byte)(len & 0xFF));
-            buf = buf.Concat(tmpByte).ToArray();
-
-            // append data
-            buf = buf.Concat(data).ToArray();
-
+            byte[] buf = new byte[data.Length + 4];
+            BinaryPrimitives.WriteInt32BigEndian(buf, data.Length);
+            data.CopyTo(buf, 4);
             return buf;
         }
 
@@ -237,32 +221,37 @@ namespace TVHeadEnd.HTSP
 
         private byte[] SerializeBinary(IDictionary map)
         {
-            byte[] buf = Array.Empty<byte>();
+            using var buffer = new MemoryStream();
             foreach (object key in map.Keys)
             {
                 object? value = map[key];
                 byte[] sub = SerializeBinary(key.ToString() ?? string.Empty, value);
-                buf = buf.Concat(sub).ToArray();
+                buffer.Write(sub);
             }
 
-            return buf;
+            return buffer.ToArray();
         }
 
         private byte[] SerializeBinary(ICollection list)
         {
-            byte[] buf = Array.Empty<byte>();
+            using var buffer = new MemoryStream();
             foreach (object value in list)
             {
                 byte[] sub = SerializeBinary(string.Empty, value);
-                buf = buf.Concat(sub).ToArray();
+                buffer.Write(sub);
             }
 
-            return buf;
+            return buffer.ToArray();
         }
 
         private byte[] SerializeBinary(string name, object? value)
         {
             byte[] bName = GetBytes(name);
+            if (bName.Length > byte.MaxValue)
+            {
+                throw new IOException("HTSP field name exceeds 255 UTF-8 bytes");
+            }
+
             byte[] bData = Array.Empty<byte>();
             byte type;
 
@@ -290,6 +279,11 @@ namespace TVHeadEnd.HTSP
             {
                 type = HTSMessage.HmfBin;
                 bData = (byte[])value;
+            }
+            else if (value is HTSMessage nested)
+            {
+                type = HmfMap;
+                bData = SerializeBinary(nested._dict);
             }
             else if (value is IDictionary)
             {
@@ -324,26 +318,17 @@ namespace TVHeadEnd.HTSP
             return buf;
         }
 
-        private byte[] ToByteArray(System.Numerics.BigInteger big)
+        private static byte[] ToByteArray(System.Numerics.BigInteger big)
         {
-            byte[] b = BitConverter.GetBytes((long)big);
-            byte[] b1 = Array.Empty<byte>();
-            bool tail = false;
-            for (int ii = 0; ii < b.Length; ii++)
+            Span<byte> bytes = stackalloc byte[8];
+            BinaryPrimitives.WriteInt64LittleEndian(bytes, (long)big);
+            int length = bytes.Length;
+            while (length > 1 && bytes[length - 1] == 0)
             {
-                if (b[ii] != 0 || !tail)
-                {
-                    tail = true;
-                    b1 = b1.Concat(new byte[] { b[ii] }).ToArray();
-                }
+                length--;
             }
 
-            if (b1.Length == 0)
-            {
-                b1 = new byte[1];
-            }
-
-            return b1;
+            return bytes[..length].ToArray();
         }
 
         public static HTSMessage? Parse(byte[] data, ILogger<HTSMessage> logger)
@@ -362,16 +347,14 @@ namespace TVHeadEnd.HTSP
                 return null;
             }
 
-            // drops 4 bytes (length information)
-            byte[] messageData = new byte[len];
-            Array.Copy(data, 4, messageData, 0, len);
+            return ParsePayload(data.AsSpan(4, (int)len), logger);
+        }
 
-            HTSMessage msg = DeserializeBinary(messageData);
-
-            msg._logger = logger;
-            msg._data = data;
-
-            return msg;
+        internal static HTSMessage ParsePayload(ReadOnlySpan<byte> data, ILogger<HTSMessage> logger)
+        {
+            var message = new HTSMessage { _logger = logger };
+            ReadFields(data, message, null);
+            return message;
         }
 
         public static long UIntToLong(byte b1, byte b2, byte b3, byte b4)
@@ -388,101 +371,100 @@ namespace TVHeadEnd.HTSP
             return i;
         }
 
-        private static System.Numerics.BigInteger ToBigInteger(byte[] b)
+        // Reuse only known protocol keys. Arbitrary names and metadata are never interned.
+        private static string FieldName(ReadOnlySpan<byte> name)
         {
-            byte[] b1 = new byte[8];
-            for (int ii = 0; ii < b.Length; ii++)
+            return name.Length switch
             {
-                b1[ii] = b[ii];
-            }
-
-            long lValue = BitConverter.ToInt64(b1, 0);
-            return new System.Numerics.BigInteger(lValue);
+                4 when name.SequenceEqual("stop"u8) => "stop",
+                5 when name.SequenceEqual("start"u8) => "start",
+                5 when name.SequenceEqual("title"u8) => "title",
+                5 when name.SequenceEqual("image"u8) => "image",
+                7 when name.SequenceEqual("summary"u8) => "summary",
+                7 when name.SequenceEqual("eventId"u8) => "eventId",
+                8 when name.SequenceEqual("subtitle"u8) => "subtitle",
+                9 when name.SequenceEqual("channelId"u8) => "channelId",
+                9 when name.SequenceEqual("episodeId"u8) => "episodeId",
+                10 when name.SequenceEqual("firstAired"u8) => "firstAired",
+                10 when name.SequenceEqual("starRating"u8) => "starRating",
+                11 when name.SequenceEqual("description"u8) => "description",
+                11 when name.SequenceEqual("nextEventId"u8) => "nextEventId",
+                11 when name.SequenceEqual("contentType"u8) => "contentType",
+                12 when name.SequenceEqual("serieslinkId"u8) => "serieslinkId",
+                12 when name.SequenceEqual("seasonNumber"u8) => "seasonNumber",
+                13 when name.SequenceEqual("serieslinkUri"u8) => "serieslinkUri",
+                13 when name.SequenceEqual("episodeNumber"u8) => "episodeNumber",
+                _ => Encoding.UTF8.GetString(name)
+            };
         }
 
-        private static HTSMessage DeserializeBinary(byte[] messageData)
+        private static void ReadFields(ReadOnlySpan<byte> data, HTSMessage? map, List<object>? list, int depth = 0)
         {
-            byte type, namelen;
-            long datalen;
-
-            HTSMessage msg = new HTSMessage();
-            int cnt = 0;
-
-            ByteBuffer buf = new ByteBuffer(messageData);
-            while (buf.HasRemaining())
+            if (depth > 64)
             {
-                type = buf.Get();
-                namelen = buf.Get();
-                datalen = UIntToLong(buf.Get(), buf.Get(), buf.Get(), buf.Get());
+                throw new IOException("Excessive HTSP nesting");
+            }
 
-                if (buf.Length() < namelen + datalen)
+            while (!data.IsEmpty)
+            {
+                if (data.Length < 6)
                 {
-                    throw new IOException("[TVHclient] HTSMessage.deserializeBinary: buffer limit exceeded");
+                    throw new IOException("Truncated HTSP field");
                 }
 
-                // Get the key for the map (the name)
-                string name;
-                if (namelen == 0)
+                byte type = data[0];
+                int nameLength = data[1];
+                int length = BinaryPrimitives.ReadInt32BigEndian(data[2..]);
+                data = data[6..];
+                if (length < 0 || length > data.Length - nameLength)
                 {
-                    name = Convert.ToString(cnt++, CultureInfo.InvariantCulture);
+                    throw new IOException("Invalid HTSP field length");
+                }
+
+                var value = data.Slice(nameLength, length);
+                object item;
+                switch (type)
+                {
+                    case HmfStr:
+                        item = Encoding.UTF8.GetString(value);
+                        break;
+                    case HmfBin:
+                        item = value.ToArray();
+                        break;
+                    case HmfS64 when length <= 8:
+                        item = new System.Numerics.BigInteger(value, isUnsigned: length < 8);
+                        break;
+                    case HmfMap:
+                        var nested = new HTSMessage();
+                        // Adjacent maps in a list (especially guide events) usually share a schema.
+                        if (list is { Count: > 0 } && list[^1] is HTSMessage previous)
+                        {
+                            nested._dict.EnsureCapacity(Math.Min(previous._dict.Count, 32));
+                        }
+
+                        ReadFields(value, nested, null, depth + 1);
+                        item = nested;
+                        break;
+                    case HmfList:
+                        var children = new List<object>();
+                        ReadFields(value, null, children, depth + 1);
+                        item = children;
+                        break;
+                    default:
+                        throw new IOException("Invalid HTSP field type or size");
+                }
+
+                if (list != null)
+                {
+                    list.Add(item);
                 }
                 else
                 {
-                    byte[] bName = new byte[namelen];
-                    buf.Get(bName);
-                    name = NewString(bName);
+                    map!.PutField(FieldName(data[..nameLength]), item);
                 }
 
-                // Get the actual content
-                object? obj;
-                byte[] bData = new byte[datalen];
-                buf.Get(bData);
-
-                switch (type)
-                {
-                    case HTSMessage.HmfStr:
-                        {
-                            obj = NewString(bData);
-                            break;
-                        }
-
-                    case HmfBin:
-                        {
-                            obj = bData;
-                            break;
-                        }
-
-                    case HmfS64:
-                        {
-                            obj = ToBigInteger(bData);
-                            break;
-                        }
-
-                    case HmfMap:
-                        {
-                            obj = DeserializeBinary(bData);
-                            break;
-                        }
-
-                    case HmfList:
-                        {
-                            obj = new List<object>(DeserializeBinary(bData)._dict.Values);
-                            break;
-                        }
-
-                    default:
-                        throw new IOException("[TVHclient] HTSMessage.deserializeBinary: unknown data type");
-                }
-
-                msg.PutField(name, obj);
+                data = data[(nameLength + length)..];
             }
-
-            return msg;
-        }
-
-        private static string NewString(byte[] bytes)
-        {
-            return System.Text.Encoding.UTF8.GetString(bytes, 0, bytes.Length);
         }
 
         private byte[] GetBytes(string s)

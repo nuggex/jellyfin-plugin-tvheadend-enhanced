@@ -1,17 +1,16 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
-using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using MediaBrowser.Controller.LiveTv;
 using Microsoft.Extensions.Logging;
 using TVHeadEnd.DataHelper;
 using TVHeadEnd.HTSP;
+using TVHeadEnd.TimeoutHelper;
 
 namespace TVHeadEnd
 {
-    public class HTSConnectionHandler : IHTSConnectionListener, IDisposable
+    public class HTSConnectionHandler : IDisposable
     {
         /// <summary>
         /// DVR_PRIO_IMPORTANT - the lowest value TVHeadend accepts for a recording priority.
@@ -28,26 +27,23 @@ namespace TVHeadEnd
         /// </summary>
         private const int DvrPriorityNotSet = 5;
 
-        private readonly object _lock = new object();
+        private readonly SemaphoreSlim _guideSlots = new(4, 4);
+        private readonly Dictionary<(int Channel, long End, CancellationToken Token), Task<TaskWithTimeoutResult<HTSMessage>>> _guideRequests = new();
+        private readonly SemaphoreSlim _connectionGate = new(1, 1);
 
         private readonly ILoggerFactory _loggerFactory;
         private readonly ILogger<HTSConnectionHandler> _logger;
 
-        // Data helpers
-        private readonly ChannelDataHelper _channelDataHelper;
-        private readonly DvrDataHelper _dvrDataHelper;
-        private readonly AutorecDataHelper _autorecDataHelper;
+        private readonly object _configurationLock = new();
 
-        private readonly Dictionary<string, string> _headers = new Dictionary<string, string>();
-
-        private volatile bool _initialLoadFinished;
-        private volatile bool _connected;
+        private volatile ConnectionMetadata? _metadata;
+        private bool _includeUnnumberedChannels;
         private volatile bool _configured;
 
         private HTSConnectionAsync? _htsConnection;
         private int _priority;
         private string _profile = string.Empty;
-        private string _httpBaseUrl = string.Empty;
+        private Uri _endpoint = null!;
         private string _channelType = string.Empty;
         private string _tvhServerName = string.Empty;
         private int _httpPort;
@@ -64,17 +60,9 @@ namespace TVHeadEnd
         {
             _loggerFactory = loggerFactory;
             _logger = loggerFactory.CreateLogger<HTSConnectionHandler>();
-
-            // System.Diagnostics.StackTrace t = new System.Diagnostics.StackTrace();
-            _logger.LogDebug("[TVHclient] HTSConnectionHandler");
-
-            _channelDataHelper = new ChannelDataHelper(loggerFactory.CreateLogger<ChannelDataHelper>());
-            _dvrDataHelper = new DvrDataHelper(loggerFactory.CreateLogger<DvrDataHelper>());
-            _autorecDataHelper = new AutorecDataHelper(loggerFactory.CreateLogger<AutorecDataHelper>());
-
-            // The channel type is applied in Init(), once the configuration has been read.
-            // ChannelDataHelper defaults to "Ignore" until then.
         }
+
+        private ConnectionMetadata Metadata => _metadata ?? throw new InvalidOperationException("TVHeadend has not completed initial synchronization");
 
         public void SetLiveTvService(LiveTvService liveTvService)
         {
@@ -86,33 +74,41 @@ namespace TVHeadEnd
             return _liveTvService;
         }
 
-        public int WaitForInitialLoad(CancellationToken cancellationToken)
+        public async Task<int> WaitForInitialLoad(CancellationToken cancellationToken)
         {
-            EnsureConnection();
-            DateTime start = DateTime.Now;
-            while (!_initialLoadFinished || cancellationToken.IsCancellationRequested)
+            cancellationToken.ThrowIfCancellationRequested();
+            var connection = await EnsureConnectionAsync(cancellationToken).ConfigureAwait(false);
+            try
             {
-                Thread.Sleep(500);
-                TimeSpan duration = DateTime.Now - start;
-                long durationInSec = duration.Ticks / TimeSpan.TicksPerSecond;
-                if (durationInSec > 60 * 15) // 15 Min timeout, should be enough to load huge data count
-                {
-                    return -1;
-                }
+                await connection.InitialLoad.WaitAsync(TimeSpan.FromMinutes(15), cancellationToken).ConfigureAwait(false);
+                return 0;
             }
-
-            return 0;
+            catch (TimeoutException)
+            {
+                connection.Stop();
+                return -1;
+            }
         }
 
         private void Init()
         {
-            if (_configured == true)
+            if (_configured)
             {
                 return;
             }
 
-            _logger.LogDebug("[TVHclient] HTSConnectionHandler - Init()");
+            lock (_configurationLock)
+            {
+                if (!_configured)
+                {
+                    ReadConfiguration();
+                    _configured = true;
+                }
+            }
+        }
 
+        private void ReadConfiguration()
+        {
             var config = Plugin.Instance.Configuration;
 
             _logger.LogDebug("[TVHclient] HTSConnectionHandler - Config initialized");
@@ -160,20 +156,10 @@ namespace TVHeadEnd
             _htspPort = config.HTSP_Port;
 
             _userName = config.Username.Trim();
-            _password = config.Password.Trim();
+            _password = config.Password;
 
-            _httpBaseUrl = BuildHttpBaseUrl();
-
-            string authInfo = _userName + ":" + _password;
-            authInfo = Convert.ToBase64String(Encoding.Default.GetBytes(authInfo));
-            _headers["Authorization"] = "Basic " + authInfo;
-
-            // The constructor runs before any configuration is available, so the channel type
-            // has to be handed to the data helper here, once it has actually been read.
-            _channelDataHelper.SetChannelType4Other(_channelType);
-            _channelDataHelper.SetIncludeUnnumberedChannels(config.IncludeUnnumberedChannels);
-
-            _configured = true;
+            _endpoint = BuildEndpoint();
+            _includeUnnumberedChannels = config.IncludeUnnumberedChannels;
         }
 
         /// <summary>
@@ -221,151 +207,138 @@ namespace TVHeadEnd
                 resolved);
 
             _webRoot = resolved;
-            _httpBaseUrl = BuildHttpBaseUrl();
+            _endpoint = BuildEndpoint();
         }
 
-        /// <summary>
-        /// Builds the TVHeadend HTTP base URL from the current settings.
-        /// </summary>
-        /// <returns>The HTTP base URL.</returns>
-        private string BuildHttpBaseUrl()
+        private Uri BuildEndpoint()
         {
-            if (_enableSubsMaudios)
+            if (Uri.CheckHostName(_tvhServerName) == UriHostNameType.Unknown)
             {
-                // Use HTTP basic auth instead of TVH ticketing system for authentication to allow the users to switch subs or audio tracks at any time
-                return "http://" + _userName + ":" + _password + "@" + _tvhServerName + ":" + _httpPort + _webRoot;
+                throw new InvalidOperationException("TVHeadend requires a hostname or IP address without credentials or a URL scheme");
             }
 
-            return "http://" + _tvhServerName + ":" + _httpPort + _webRoot;
+            return new UriBuilder(Uri.UriSchemeHttp, _tvhServerName, _httpPort, _webRoot + "/").Uri;
         }
 
-        /// <summary>
-        /// Turns an image reference from an HTSP message into an absolute URL.
-        /// </summary>
-        /// <remarks>
-        /// TVHeadend's imagecache references are version dependent: below the per-field
-        /// threshold the server sends an absolute <c>http://</c> URL, between HTSP v8 and v14
-        /// a root-relative <c>/imagecache/N</c> path, and from v15 on a relative
-        /// <c>imagecache/N</c> path. EPG providers may also supply an absolute URL directly.
-        /// Anything that is not already absolute is resolved against the configured TVHeadend
-        /// HTTP endpoint, so every negotiated protocol version yields a usable URL.
-        /// </remarks>
-        /// <param name="image">The raw image value from an HTSP message.</param>
-        /// <returns>An absolute URL, or <c>null</c> when no image was supplied.</returns>
+        internal string GetPlaybackUrl(Ticket ticket) => ticket.GetUrl(_endpoint);
+
         public string? ResolveImageUrl(string? image)
         {
-            if (string.IsNullOrEmpty(image))
-            {
-                return null;
-            }
-
-            if (image.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
-                || image.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
-            {
-                return image;
-            }
-
-            return GetAuthenticatedUrl(image);
+            return ChannelIconCache.Resolve(_endpoint, image)?.AbsoluteUri;
         }
 
-        /// <summary>
-        /// Builds an absolute, credentialed URL for a resource served by TVHeadend over HTTP.
-        /// </summary>
-        /// <remarks>
-        /// The web root is the one reported by the server, so a connection is established first.
-        /// </remarks>
-        /// <param name="relativePath">The path below the web root, with or without a leading slash.</param>
-        /// <returns>An absolute URL including the configured credentials.</returns>
-        public string GetAuthenticatedUrl(string relativePath)
+        internal Task PopulateChannelIconsAsync(IEnumerable<ChannelInfo> channels, CancellationToken cancellationToken)
         {
-            EnsureConnection();
-
-            return "http://" + _userName + ":" + _password + "@" + _tvhServerName + ":" + _httpPort + _webRoot
-                + "/" + relativePath.TrimStart('/');
+            return ChannelIconCache.PopulateAsync(
+                channels,
+                _endpoint,
+                new System.Net.NetworkCredential(_userName, _password),
+                Plugin.Instance.IconDirectory,
+                _logger,
+                cancellationToken);
         }
 
-        public string? GetChannelImageUrl(string channelId)
+        private async Task<HTSConnectionAsync> EnsureConnectionAsync(CancellationToken cancellationToken)
         {
-            Init();
-
-            _logger.LogDebug("[TVHclient] HTSConnectionHandler.GetChannelImage: channelId: {Id}", channelId);
-
-            return ResolveImageUrl(_channelDataHelper.GetChannelIcon4ChannelId(channelId));
-        }
-
-        public Dictionary<string, string> GetHeaders()
-        {
-            return new Dictionary<string, string>(_headers);
-        }
-
-        // private static Stream ImageToPNGStream(Image image)
-        // {
-        //    Stream stream = new System.IO.MemoryStream();
-        //    image.Save(stream, ImageFormat.Png);
-        //    stream.Position = 0;
-        //    return stream;
-        // }
-
-        private void EnsureConnection()
-        {
-            Init();
-
-            // _logger.LogDebug("[TVHclient] HTSConnectionHandler.ensureConnection");
-            if (_htsConnection == null || _htsConnection.NeedsRestart())
+            await _connectionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
             {
-                _logger.LogDebug("[TVHclient] HTSConnectionHandler.ensureConnection: create new HTS connection");
-                // "clientversion" is the client's own version, not the protocol version -
-                // TVHeadend only reports it, but sending the HTSP number here was misleading.
-                Version? version = typeof(HTSConnectionHandler).Assembly.GetName().Version;
-                _htsConnection = new HTSConnectionAsync(
-                    this,
-                    "Jellyfin-TVHeadend",
-                    version?.ToString() ?? "unknown",
-                    _loggerFactory);
-                _connected = false;
-            }
-
-            lock (_lock)
-            {
-                if (!_connected)
+                Init();
+                if (_htsConnection != null && !_htsConnection.NeedsRestart())
                 {
-                    _logger.LogDebug(
-                        "[TVHclient] HTSConnectionHandler.ensureConnection: used connection parameters: " +
-                        "TVH Server = '{Servername}'; HTTP Port = '{Httpport}'; HTSP Port = '{Htspport}'; Web-Root = '{Webroot}'; " +
-                        "User = '{User}'; Password set = '{Passexists}'",
-                        _tvhServerName,
-                        _httpPort,
-                        _htspPort,
-                        _webRoot,
-                        _userName,
-                        _password.Length > 0);
+                    return _htsConnection;
+                }
 
-                    _htsConnection.Open(_tvhServerName, _htspPort);
-                    _connected = _htsConnection.Authenticate(_userName, _password);
-
-                    if (_connected)
+                _htsConnection?.Dispose();
+                var version = typeof(HTSConnectionHandler).Assembly.GetName().Version;
+                var metadata = new ConnectionMetadata(_loggerFactory, snapshot => _metadata = snapshot);
+                metadata.Channels.SetChannelType4Other(_channelType);
+                metadata.Channels.SetIncludeUnnumberedChannels(_includeUnnumberedChannels);
+                var connection = new HTSConnectionAsync(metadata, "Jellyfin-TVHeadend", version?.ToString() ?? "unknown", _loggerFactory);
+                _htsConnection = connection;
+                try
+                {
+                    await connection.OpenAsync(_tvhServerName, _htspPort, cancellationToken).ConfigureAwait(false);
+                    if (!await connection.AuthenticateAsync(_userName, _password, cancellationToken).ConfigureAwait(false))
                     {
-                        ApplyServerWebRoot(_htsConnection.GetWebRoot());
+                        throw new InvalidOperationException("TVHeadend authentication failed");
                     }
 
-                    _logger.LogInformation(
-                        "[TVHclient] HTSConnectionHandler.EnsureConnection: connection established = {Connected}; "
-                        + "TVH server = '{ServerName}' {ServerVersion}; HTSP version negotiated = {NegotiatedHtspVersion} "
-                        + "(server supports up to {ServerHtspVersion}, client up to {ClientHtspVersion})",
-                        _connected,
-                        _htsConnection.GetServername(),
-                        _htsConnection.GetServerversion(),
-                        _htsConnection.GetNegotiatedProtocolVersion(),
-                        _htsConnection.GetServerProtocolVersion(),
-                        HTSMessage.HtspVersion);
+                    ApplyServerWebRoot(connection.GetWebRoot());
+                    _logger.LogInformation("Connected to {ServerName} {ServerVersion}, HTSP version {Version}", connection.GetServername(), connection.GetServerversion(), connection.GetNegotiatedProtocolVersion());
+                    return connection;
+                }
+                catch
+                {
+                    connection.Stop();
+                    throw;
+                }
+            }
+            finally
+            {
+                _connectionGate.Release();
+            }
+        }
+
+        // A refresh can query the same channel for different start dates. HTSP only
+        // receives the end time. Share the reply within the same cancellation scope.
+        internal async Task<TaskWithTimeoutResult<HTSMessage>> GetEventsAsync(int channel, long end, TimeSpan timeout, CancellationToken cancellationToken)
+        {
+            var key = (channel, end, cancellationToken);
+            Task<TaskWithTimeoutResult<HTSMessage>> request;
+            lock (_guideRequests)
+            {
+                if (!_guideRequests.TryGetValue(key, out request!))
+                {
+                    request = QueryEventsAsync(channel, end, timeout, cancellationToken);
+                    _guideRequests.Add(key, request);
+                }
+            }
+
+            try
+            {
+                return await request.ConfigureAwait(false);
+            }
+            finally
+            {
+                lock (_guideRequests)
+                {
+                    if (_guideRequests.TryGetValue(key, out var current) && current == request)
+                    {
+                        _guideRequests.Remove(key);
+                    }
                 }
             }
         }
 
-        public void SendMessage(HTSMessage message, IHTSResponseHandler responseHandler)
+        private async Task<TaskWithTimeoutResult<HTSMessage>> QueryEventsAsync(int channel, long end, TimeSpan timeout, CancellationToken cancellationToken)
         {
-            EnsureConnection();
-            _htsConnection!.SendMessage(message, responseHandler);
+            await _guideSlots.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                var query = new HTSMessage { Method = "getEvents" };
+                query.PutField("channelId", channel);
+                query.PutField("maxTime", end);
+                return await RequestAsync(query, timeout, cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                _guideSlots.Release();
+            }
+        }
+
+        public async Task<TaskWithTimeoutResult<HTSMessage>> RequestAsync(HTSMessage message, TimeSpan timeout, CancellationToken cancellationToken)
+        {
+            try
+            {
+                var connection = await EnsureConnectionAsync(cancellationToken).ConfigureAwait(false);
+                var response = await connection.RequestAsync(message, timeout, cancellationToken).ConfigureAwait(false);
+                return new TaskWithTimeoutResult<HTSMessage> { Result = response };
+            }
+            catch (TimeoutException)
+            {
+                return new TaskWithTimeoutResult<HTSMessage> { HasTimeout = true };
+            }
         }
 
         /// <summary>
@@ -374,13 +347,12 @@ namespace TVHeadEnd
         /// <returns>The negotiated HTSP version.</returns>
         public int GetNegotiatedProtocolVersion()
         {
-            EnsureConnection();
             return _htsConnection!.GetNegotiatedProtocolVersion();
         }
 
-        public Task<IEnumerable<ChannelInfo>> BuildChannelInfos(CancellationToken cancellationToken)
+        public IEnumerable<ChannelInfo> BuildChannelInfos(CancellationToken cancellationToken)
         {
-            return _channelDataHelper.BuildChannelInfos(cancellationToken);
+            return Metadata.Channels.BuildChannelInfos(cancellationToken);
         }
 
         public int GetPriority()
@@ -395,14 +367,6 @@ namespace TVHeadEnd
             return _profile;
         }
 
-        public string GetHttpBaseUrl()
-        {
-            // The web root is taken from the HTSP handshake, so a connection is required
-            // before the base URL is known to be correct.
-            EnsureConnection();
-            return _httpBaseUrl;
-        }
-
         public bool GetEnableSubsMaudios()
         {
             Init();
@@ -415,9 +379,9 @@ namespace TVHeadEnd
             return _forceDeinterlace;
         }
 
-        public async Task<IEnumerable<MyRecordingInfo>> BuildDvrInfos(CancellationToken cancellationToken)
+        public IEnumerable<MyRecordingInfo> BuildDvrInfos(CancellationToken cancellationToken)
         {
-            var recordings = (await _dvrDataHelper.BuildDvrInfos(cancellationToken).ConfigureAwait(false)).ToList();
+            var recordings = Metadata.Recordings.BuildDvrInfos(cancellationToken);
 
             // Like program images, recording artwork arrives as an imagecache reference relative
             // to the web root from HTSP v34 on. Resolve it into an absolute URL Jellyfin can fetch.
@@ -444,103 +408,14 @@ namespace TVHeadEnd
             return recordings;
         }
 
-        public Task<IEnumerable<SeriesTimerInfo>> BuildAutorecInfos(CancellationToken cancellationToken)
+        public IEnumerable<SeriesTimerInfo> BuildAutorecInfos(CancellationToken cancellationToken)
         {
-            return _autorecDataHelper.BuildAutorecInfos(cancellationToken);
+            return Metadata.Timers.BuildAutorecInfos(cancellationToken);
         }
 
-        public Task<IEnumerable<TimerInfo>> BuildPendingTimersInfos(CancellationToken cancellationToken)
+        public IEnumerable<TimerInfo> BuildPendingTimersInfos(CancellationToken cancellationToken)
         {
-            return _dvrDataHelper.BuildPendingTimersInfos(cancellationToken);
-        }
-
-        public void OnError(Exception ex)
-        {
-            _logger.LogError(ex, "[TVHclient] HTSConnectionHandler: HTSP error");
-            _htsConnection?.Stop();
-            _htsConnection = null;
-            _connected = false;
-            // _liveTvService.sendDataSourceChanged();
-            EnsureConnection();
-        }
-
-        public void OnMessage(HTSMessage? response)
-        {
-            if (response != null)
-            {
-                switch (response.Method)
-                {
-                    case "tagAdd":
-                    case "tagUpdate":
-                    case "tagDelete":
-                        // _logger.LogCritical("[TVHclient] tad add/update/delete {Resp}", response.ToString());
-                        break;
-
-                    case "channelAdd":
-                    case "channelUpdate":
-                        _channelDataHelper.Add(response);
-                        break;
-
-                    case "dvrEntryAdd":
-                        _dvrDataHelper.DvrEntryAdd(response);
-                        break;
-                    case "dvrEntryUpdate":
-                        _dvrDataHelper.DvrEntryUpdate(response);
-                        break;
-                    case "dvrEntryDelete":
-                        _dvrDataHelper.DvrEntryDelete(response);
-                        break;
-
-                    case "autorecEntryAdd":
-                        _autorecDataHelper.AutorecEntryAdd(response);
-                        break;
-                    case "autorecEntryUpdate":
-                        _autorecDataHelper.AutorecEntryUpdate(response);
-                        break;
-                    case "autorecEntryDelete":
-                        _autorecDataHelper.AutorecEntryDelete(response);
-                        break;
-
-                    case "eventAdd":
-                    case "eventUpdate":
-                    case "eventDelete":
-                        // should not happen as we don't subscribe for this events.
-                        break;
-
-                    // case "subscriptionStart":
-                    // case "subscriptionGrace":
-                    // case "subscriptionStop":
-                    // case "subscriptionSkip":
-                    // case "subscriptionSpeed":
-                    // case "subscriptionStatus":
-                    //    _logger.LogCritical("[TVHclient] subscription events {Resp}", response.ToString());
-                    //    break;
-
-                    // case "queueStatus":
-                    //    _logger.LogCritical("[TVHclient] queueStatus event {Resp}", response.ToString());
-                    //    break;
-
-                    // case "signalStatus":
-                    //    _logger.LogCritical("[TVHclient] signalStatus event {Resp}", response.ToString());
-                    //    break;
-
-                    // case "timeshiftStatus":
-                    //    _logger.LogCritical("[TVHclient] timeshiftStatus event {Resp}", response.ToString());
-                    //    break;
-
-                    // case "muxpkt": // streaming data
-                    //    _logger.LogCritical("[TVHclient] muxpkt event {Resp}", response.ToString());
-                    //    break;
-
-                    case "initialSyncCompleted":
-                        _initialLoadFinished = true;
-                        break;
-
-                    default:
-                        // _logger.LogCritical("[TVHclient] Method '{Method}' not handled in LiveTvService.cs", response.Method);
-                        break;
-                }
-            }
+            return Metadata.Recordings.BuildPendingTimersInfos(cancellationToken);
         }
 
         /// <inheritdoc />
@@ -560,6 +435,8 @@ namespace TVHeadEnd
             {
                 _htsConnection?.Dispose();
                 _htsConnection = null;
+                _connectionGate.Dispose();
+                _guideSlots.Dispose();
             }
         }
     }

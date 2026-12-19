@@ -1,11 +1,9 @@
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 using TVHeadEnd.HTSP;
-using TVHeadEnd.HTSP.Responses;
 using TVHeadEnd.TimeoutHelper;
 
 namespace TVHeadEnd;
@@ -14,26 +12,26 @@ public class AccessTicketHandler
 {
     private readonly ILogger<AccessTicketHandler> _logger;
 
-    private readonly HTSConnectionHandler _htsConnectionHandler;
+    private readonly Func<HTSMessage, TimeSpan, CancellationToken, Task<TaskWithTimeoutResult<HTSMessage>>> _request;
     private readonly string _ticketItemType;
     private readonly TimeSpan _requestTimeout;
     private readonly int _requestRetries;
     private readonly TimeSpan _ticketLifeSpan;
 
-    private readonly ConcurrentDictionary<string, Task<Ticket>> _ticketCache = new();
+    private readonly Dictionary<string, Task<Ticket>> _ticketCache = new();
 
     private volatile int _ticketIdSequence;
 
     internal AccessTicketHandler(
         ILoggerFactory loggerFactory,
-        HTSConnectionHandler htsConnectionHandler,
+        Func<HTSMessage, TimeSpan, CancellationToken, Task<TaskWithTimeoutResult<HTSMessage>>> request,
         TimeSpan requestTimeout,
         int requestRetries,
         TimeSpan ticketLifeSpan,
         TicketType ticketType)
     {
         _logger = loggerFactory.CreateLogger<AccessTicketHandler>();
-        _htsConnectionHandler = htsConnectionHandler;
+        _request = request;
         _requestTimeout = requestTimeout;
         _requestRetries = requestRetries;
         _ticketLifeSpan = ticketLifeSpan;
@@ -48,88 +46,81 @@ public class AccessTicketHandler
 
     public async Task<Ticket> GetTicket(string itemId, CancellationToken cancellationToken)
     {
-        var now = DateTime.UtcNow;
-        Ticket? ticket = null;
-
-        while (_ticketCache.TryGetValue(itemId, out var ticketTask))
+        while (true)
         {
+            cancellationToken.ThrowIfCancellationRequested();
+            bool startedHere = false;
+            Task<Ticket> pending;
+            lock (_ticketCache)
+            {
+                if (!_ticketCache.TryGetValue(itemId, out pending!) || pending.IsFaulted || pending.IsCanceled)
+                {
+                    startedHere = true;
+                    pending = GetTicketRecord(itemId, null, cancellationToken);
+                    _ticketCache[itemId] = pending;
+                }
+            }
+
             try
             {
-                ticket = await ticketTask.ConfigureAwait(false);
+                var ticket = await pending.WaitAsync(cancellationToken).ConfigureAwait(false);
+                if (ticket.Expires > DateTime.UtcNow)
+                {
+                    return ticket;
+                }
+
+                lock (_ticketCache)
+                {
+                    if (_ticketCache[itemId] == pending)
+                    {
+                        _ticketCache[itemId] = GetTicketRecord(itemId, ticket, cancellationToken);
+                    }
+                }
             }
-            catch
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && pending.IsCanceled && !startedHere)
             {
-                // The cached request failed (e.g. TVH unreachable). Drop it so
-                // the next attempt can request a fresh ticket, otherwise this
-                // item could never be played again without a restart.
-                _ticketCache.TryRemove(new KeyValuePair<string, Task<Ticket>>(itemId, ticketTask));
-                ticket = null;
-                break;
+                // The caller that started this request left. Let remaining callers share a retry.
             }
-
-            if (ticket.Expires > now)
-            {
-                return ticket; // non-expired ticket from cache
-            }
-
-            _logger.LogDebug(
-                "[TVHclient] AccessTicketHandler.GetAccessTicket: Cache expired for {ItemType}={ItemId}. Revalidating ticket (#{TicketId})",
-                _ticketItemType,
-                itemId,
-                ticket.Id);
-            _ticketCache.TryRemove(new KeyValuePair<string, Task<Ticket>>(itemId, ticketTask));
-        }
-
-        var newTicketTask = _ticketCache.GetOrAdd(itemId, _ => GetTicketRecord(itemId, ticket, now, cancellationToken));
-        try
-        {
-            return await newTicketTask.ConfigureAwait(false);
-        }
-        catch
-        {
-            _ticketCache.TryRemove(new KeyValuePair<string, Task<Ticket>>(itemId, newTicketTask));
-            throw;
         }
     }
 
-    private Task<Ticket> GetTicketRecord(string itemId, Ticket? currentRecord, DateTime now, CancellationToken cancellation)
+    internal Task<Ticket> GetProbeTicket(string itemId, CancellationToken cancellationToken)
     {
-        return RequestTicket(itemId, cancellation).ContinueWith(
-            ticketTask =>
-            {
-                var response = ticketTask.Result;
-                var path = response.GetString("path");
-                var ticket = response.GetString("ticket");
+        // Do not consume the playback ticket while detecting the video format.
+        return GetTicketRecord(itemId, null, cancellationToken);
+    }
 
-                if (path == null || ticket == null)
-                {
-                    throw new InvalidOperationException("TVH returned a playback ticket without a path or ticket value");
-                }
+    private async Task<Ticket> GetTicketRecord(string itemId, Ticket? currentRecord, CancellationToken cancellation)
+    {
+        var response = await RequestTicket(itemId, cancellation).ConfigureAwait(false);
+        var path = response.GetString("path", null);
+        var ticket = response.GetString("ticket", null);
 
-                var id = (currentRecord != null && path == currentRecord.Path && ticket == currentRecord.TicketParam)
-                    ? currentRecord.Id
-                    : $"{NextTicketId()}";
+        if (string.IsNullOrWhiteSpace(path) || string.IsNullOrWhiteSpace(ticket))
+        {
+            throw new InvalidOperationException("TVH returned a playback ticket without a path or ticket value");
+        }
 
-                if (id != currentRecord?.Id)
-                {
-                    _logger.LogInformation(
-                        "[TVHclient] AccessTicketHandler.GetAccessTicket: New ticket (#{TicketId}) created for {ItemType}={ItemId}",
-                        id,
-                        _ticketItemType,
-                        itemId);
-                }
+        var id = (currentRecord != null && path == currentRecord.Path && ticket == currentRecord.TicketParam)
+            ? currentRecord.Id
+            : $"{NextTicketId()}";
 
-                return new Ticket()
-                {
-                    Id = id,
-                    Path = path,
-                    TicketParam = ticket,
-                    Expires = now + _ticketLifeSpan,
-                };
-            },
-            cancellation,
-            TaskContinuationOptions.None,
-            TaskScheduler.Default);
+        if (id != currentRecord?.Id)
+        {
+            _logger.LogInformation(
+                "[TVHclient] AccessTicketHandler.GetAccessTicket: New ticket (#{TicketId}) created for {ItemType}={ItemId}",
+                id,
+                _ticketItemType,
+                itemId);
+        }
+
+        return new Ticket()
+        {
+            Id = id,
+            Path = path,
+            TicketParam = ticket,
+            Expires = DateTime.UtcNow + _ticketLifeSpan,
+        };
     }
 
     private async Task<HTSMessage> RequestTicket(string itemId, CancellationToken cancellation)
@@ -138,18 +129,11 @@ public class AccessTicketHandler
         request.PutField(_ticketItemType, itemId);
 
         for (int attempt = 1, lastAttempt = 1 + _requestRetries;
-             attempt <= lastAttempt && !cancellation.IsCancellationRequested;
+             attempt <= lastAttempt;
              attempt++)
         {
-            var runner = new TaskWithTimeoutRunner<HTSMessage>(_requestTimeout * attempt);
-            var result = await runner.RunWithTimeout(Task.Run(
-                () =>
-                {
-                    var response = new LoopBackResponseHandler();
-                    _htsConnectionHandler.SendMessage(request, response);
-                    return response.GetResponse();
-                },
-                cancellation)).ConfigureAwait(false);
+            cancellation.ThrowIfCancellationRequested();
+            var result = await _request(request, _requestTimeout * attempt, cancellation).ConfigureAwait(false);
 
             if (!result.HasTimeout)
             {

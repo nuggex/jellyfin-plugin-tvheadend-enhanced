@@ -1,5 +1,5 @@
 ﻿const TVHclientConfigurationPageVar = {
-    pluginUniqueId: '3fd018e5-5e78-4e58-b280-a0c068febee0'
+    pluginUniqueId: '10deb033-e126-48af-887a-8ca69dc8ef98'
 };
 
 export default function (view, params) {
@@ -12,7 +12,7 @@ export default function (view, params) {
             page.querySelector('#txtHTSP_Port').value = config.HTSP_Port || '9982';
             page.querySelector('#txtUserName').value = config.Username || '';
             page.querySelector('#txtPassword').value = config.Password || '';
-            page.querySelector('#txtPriority').value = config.Priority || '5';
+            page.querySelector('#txtPriority').value = config.Priority ?? '5';
             page.querySelector('#txtProfile').value = config.Profile || '';
             page.querySelector('#txtPrePadding').value = config.Pre_Padding || '0';
             page.querySelector('#txtPostPadding').value = config.Post_Padding || '0';
@@ -20,6 +20,8 @@ export default function (view, params) {
             page.querySelector('#chkIncludeUnnumberedChannels').checked = config.IncludeUnnumberedChannels !== false;
             page.querySelector('#chkHideRecordingsChannel').checked = config.HideRecordingsChannel || false;
             page.querySelector('#chkEnableSubsMaudios').checked = config.EnableSubsMaudios || false;
+            page.querySelector('#chkFastChannelSwitching').checked = config.FastChannelSwitching || false;
+            page.querySelector('#chkEnableVideoCopy').checked = config.EnableVideoCopy || false;
             page.querySelector('#chkForceDeinterlace').checked = config.ForceDeinterlace || false;
             Dashboard.hideLoadingMsg();
         });
@@ -42,6 +44,8 @@ export default function (view, params) {
             config.IncludeUnnumberedChannels = form.querySelector('#chkIncludeUnnumberedChannels').checked;
             config.HideRecordingsChannel = form.querySelector('#chkHideRecordingsChannel').checked;
             config.EnableSubsMaudios = form.querySelector('#chkEnableSubsMaudios').checked;
+            config.FastChannelSwitching = form.querySelector('#chkFastChannelSwitching').checked;
+            config.EnableVideoCopy = form.querySelector('#chkEnableVideoCopy').checked;
             config.ForceDeinterlace = form.querySelector('#chkForceDeinterlace').checked;
             ApiClient.updatePluginConfiguration(TVHclientConfigurationPageVar.pluginUniqueId, config).then(Dashboard.processPluginConfigurationUpdateResult);
         });

@@ -1,63 +1,74 @@
-<h1 align="center">Jellyfin TVHeadend Plugin</h1>
-<h3 align="center">Part of the <a href="https://jellyfin.org">Jellyfin Project</a></h3>
+# TVHeadend Enhanced for Jellyfin
 
-<p align="center">
-<img alt="Plugin Banner" src="https://raw.githubusercontent.com/jellyfin/jellyfin-ux/master/plugins/SVG/jellyfin-plugin-tvheadend.svg?sanitize=true"/>
-<br/>
-<br/>
-<a href="https://github.com/jellyfin/jellyfin-plugin-tvheadend/actions/workflows/build.yaml">
-<img alt="GitHub Workflow Status" src="https://img.shields.io/github/actions/workflow/status/jellyfin/jellyfin-plugin-tvheadend/build.yaml?branch=master"/>
-</a>
-<a href="https://github.com/jellyfin/jellyfin-plugin-tvheadend">
-<img alt="MIT License" src="https://img.shields.io/github/license/jellyfin/jellyfin-plugin-tvheadend.svg"/>
-</a>
-<a href="https://github.com/jellyfin/jellyfin-plugin-tvheadend/releases">
-<img alt="Current Release" src="https://img.shields.io/github/release/jellyfin/jellyfin-plugin-tvheadend.svg"/>
-</a>
-</p>
+TVHeadend Enhanced is an independent fork of the [Jellyfin TVHeadend plugin](https://github.com/jellyfin/jellyfin-plugin-tvheadend), distributed under the [MIT license](LICENSE).
+It adds cached channel artwork, programme icon fallback, faster guide processing and optional playback optimizations.
 
-## About
+## Build and install
 
-This plugin allows you to manage TVHeadend from Jellyfin.
+Use the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0). This build references Jellyfin.Controller 12.4.0.
 
-## Installation
+```sh
+dotnet publish TVHeadEnd/TVHeadEnd.csproj --configuration Release --output bin
+```
 
-[See the official documentation for install instructions](https://jellyfin.org/docs/general/server/plugins/index.html#installing).
+1. Stop Jellyfin. If upgrading from the upstream plugin, back up its configuration and move its plugin directory **outside** the plugins folder.
+2. Create `plugins/TVHeadEnd` under the Jellyfin data directory and copy only `bin/TVHeadEnd.dll` into it.
+3. Restart Jellyfin and open Dashboard → Plugins → TVHeadend Enhanced. Verify the connection settings, refresh the guide and refresh the recording folders.
 
-## Build
+The fork has its own plugin ID (`10deb033-e126-48af-887a-8ca69dc8ef98`) and reuses `TVHeadEnd.xml`.
+Run only one version at a time because both versions use the same assembly and configuration names.
 
-1. To build this plugin you will need the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0).
+## Playback and credentials
 
-2. Build the plugin with the following command:
+Live channels, multi-audio probes and recordings use [TVHeadend playback tickets](https://docs.tvheadend.org/documentation/development/htsp/client-to-server-rpc-methods).
+Recording entries store the TVHeadend ID. The plugin obtains a ticket when Jellyfin requests a playback source.
+Treat playback URLs as sensitive while their tickets remain valid. TVHeadend HTTP traffic is unencrypted, so use a trusted network or VPN.
+Keep the plugin configuration, Jellyfin database, caches, logs and backups private.
 
-  ```sh
-  dotnet publish TVHeadEnd/TVHeadEnd.csproj --configuration Release --output bin
-  ```
-
-3. Place `bin/TVHeadEnd.dll` in the `plugins/tvheadend` folder (you might need to create the folders) of your Jellyfin install.
+Earlier builds could store TVHeadend usernames and passwords in recording URLs.
+Refresh every previously browsed recording folder to replace old media sources, including folders hidden since the upgrade.
+Rotate the previous TVHeadend password and update the plugin settings. Old caches, logs and backups can retain earlier URLs after a refresh.
 
 ## Development
 
 The build enforces the shared Jellyfin analyzer set (StyleCop, .NET code analysis, SerilogAnalyzer and MultithreadingAnalyzer) with `TreatWarningsAsErrors`, so warnings fail the build.
-Before pushing, check formatting and analyzer compliance:
+Run these checks before pushing.
 
 ```sh
 dotnet format TVHeadEnd.slnx --verify-no-changes
 dotnet build TVHeadEnd.slnx -c Release
+dotnet run --project tests -c Release
+node tests/settings.mjs
 ```
 
 `dotnet format TVHeadEnd.slnx` (without the flag) applies the fixes it can automatically.
 
-## Releasing
+To benchmark guide decoding and conversion separately from network and database
+time, run `dotnet run --project tests -c Release -- --benchmark`.
+It reports five measured runs after warmup using 91 synthetic channel responses
+of 164 events each. Allocations cover the current thread only.
 
-To release the plugin we recommend [JPRM](https://github.com/oddstr13/jellyfin-plugin-repository-manager) that will build and package the plugin.
-For additional context and for how to add the packaged plugin zip to a plugin manifest see the [JPRM documentation](https://github.com/oddstr13/jellyfin-plugin-repository-manager) for more info.
+## Channel artwork
 
-## Contributing
+The plugin caches TVHeadend channel icons in Jellyfin's cache directory.
+It checks for updates after 24 hours or when the icon
+URL changes. External HTTP and HTTPS icons are handled by Jellyfin.
+Programmes without artwork reuse their channel's cached local icon. A guide
+refresh associates the same file with each listing without copying the image
+or requesting a remote logo per programme.
 
-We welcome all contributions and pull requests! If you have a larger feature in mind please open an issue so we can discuss the implementation before you start.
-In general refer to our [contributing guidelines](https://github.com/jellyfin/.github/blob/master/CONTRIBUTING.md) for further information.
+## Fast channel switching
 
-## Licence
+In Dashboard → Plugins → TVHeadend Enhanced, enable **Fast channel switching** and save.
+New live TV sessions use a 500 ms analysis window instead of 2 seconds.
+Jellyfin can remux compatible streams when forced deinterlacing is off.
+The optional multi-track probe retries with standard analysis on failure or
+an empty track list. If playback fails or a track is missing, uncheck the
+setting and reopen the channel. The setting defaults to off.
 
-This plugins code and packages are distributed under the MIT License. See [LICENSE](./LICENSE) for more information.
+**Allow H.264 video stream copy** is a separate experimental option, off by
+default. With multi-audio detection off, the first tune uses a separate TVHeadend ticket to
+probe the stream. Jellyfin caches the detected format for 30 minutes. When
+compatible, Jellyfin can copy H.264 video while converting audio. Clients
+that need deinterlacing or subtitle burn-in may still transcode. Disable
+this option if a channel changes format or playback becomes unreliable.

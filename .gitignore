@@ -230,3 +230,15 @@ pip-log.txt
 .mr.developer.cfg
 artifacts
 .idea
+
+# Local development server, runtime data and credentials
+/.local-jellyfin/
+/compose.yaml
+/local-jellyfin.sh
+.env
+.env.*
+TVHeadEnd.xml
+jellyfin.db*
+*.pfx
+*.pem
+*.key

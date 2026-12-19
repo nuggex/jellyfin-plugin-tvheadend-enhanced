@@ -16,7 +16,7 @@
                     <input is="emby-input" type="text" id="txtUserName" label="Username" />
                 </div>
                 <div class="inputContainer">
-                    <input is="emby-input" type="text" id="txtPassword" label="Password" />
+                    <input is="emby-input" type="password" id="txtPassword" label="Password" />
                 </div>
                 <div class="inputContainer">
                     <input is="emby-input" type="text" id="txtPriority" label="Priority of Recordings" />
@@ -58,7 +58,21 @@
                         <input is="emby-checkbox" type="checkbox" id="chkEnableSubsMaudios" />
                         <span>Enable live TV subtitles and multiple audio tracks (Experimental)</span>
                     </label>
-                    <div class="fieldDescription checkboxFieldDescription">Note: Enabling this feature has security implications and will require a server restart. (TVH username and password will appear in server logs and will be transmitted in cleartext over the network)</div>
+                    <div class="fieldDescription checkboxFieldDescription">Uses temporary TVHeadend tickets to detect tracks and open playback. Restart Jellyfin after changing this setting.</div>
+                </div>
+                <div class="checkboxContainer checkboxContainer-withDescription">
+                    <label>
+                        <input is="emby-checkbox" type="checkbox" id="chkFastChannelSwitching" />
+                        <span>Fast channel switching (experimental)</span>
+                    </label>
+                    <div class="fieldDescription checkboxFieldDescription">Reduce live TV stream analysis from 2 seconds to 500 ms and allow compatible clients to remux. Applies on the next channel open. Turn this off if playback fails or tracks are missing.</div>
+                </div>
+                <div class="checkboxContainer checkboxContainer-withDescription">
+                    <label>
+                        <input is="emby-checkbox" type="checkbox" id="chkEnableVideoCopy" />
+                        <span>Allow H.264 video stream copy (experimental)</span>
+                    </label>
+                    <div class="fieldDescription checkboxFieldDescription">Check the channel format on first use and cache it for 30 minutes. Compatible clients can keep the original H.264 video while Jellyfin converts audio as needed. The first tune may take longer. Forced deinterlacing takes priority. Multi-track mode already checks the stream format.</div>
                 </div>
                 <div class="checkboxContainer checkboxContainer-withDescription">
                     <label>

@@ -10,17 +10,21 @@ using MediaBrowser.Controller.Channels;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Providers;
 using MediaBrowser.Model.Channels;
-using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.Entities;
 using MediaBrowser.Model.MediaInfo;
 using Microsoft.Extensions.Logging;
-using TVHeadEnd.TimeoutHelper;
 
 namespace TVHeadEnd
 {
     public class RecordingsChannel : IChannel, ISupportsDelete, ISupportsLatestMedia, IHasFolderAttributes
     {
-        private readonly TimeSpan _timeout = TimeSpan.FromMinutes(5);
+        internal const string ChannelName = "TVHeadEnd Recordings";
+
+        // Refresh previously persisted source URLs when this plugin is upgraded.
+        private static readonly DateTime _sourceRevision = string.IsNullOrEmpty(typeof(RecordingsChannel).Assembly.Location)
+            ? DateTime.UtcNow
+            : System.IO.File.GetLastWriteTimeUtc(typeof(RecordingsChannel).Assembly.Location);
+
         private readonly ILogger<LiveTvService> _logger;
         private readonly HTSConnectionHandler _htsConnectionHandler;
 
@@ -31,13 +35,7 @@ namespace TVHeadEnd
             _logger.LogDebug("[TVHclient] RecordingsChannel()");
         }
 
-        public string Name
-        {
-            get
-            {
-                return "TVHeadEnd Recordings";
-            }
-        }
+        public string Name => ChannelName;
 
         public string Description
         {
@@ -57,7 +55,7 @@ namespace TVHeadEnd
         {
             get
             {
-                return "1";
+                return "2";
             }
         }
 
@@ -148,7 +146,7 @@ namespace TVHeadEnd
 
         private Task<int> WaitForInitialLoadTask(CancellationToken cancellationToken)
         {
-            return Task.Run(() => _htsConnectionHandler.WaitForInitialLoad(cancellationToken), cancellationToken);
+            return _htsConnectionHandler.WaitForInitialLoad(cancellationToken);
         }
 
         public async Task<IEnumerable<MyRecordingInfo>> GetAllRecordingsAsync(CancellationToken cancellationToken)
@@ -163,17 +161,7 @@ namespace TVHeadEnd
                 return [];
             }
 
-            TaskWithTimeoutRunner<IEnumerable<MyRecordingInfo>> twtr = new TaskWithTimeoutRunner<IEnumerable<MyRecordingInfo>>(_timeout);
-            TaskWithTimeoutResult<IEnumerable<MyRecordingInfo>> twtRes = await
-                twtr.RunWithTimeout(_htsConnectionHandler.BuildDvrInfos(cancellationToken)).ConfigureAwait(false);
-
-            if (twtRes.HasTimeout)
-            {
-                _logger.LogDebug("[TVHclient] GetAllRecordingsAsync - Timeout");
-                return [];
-            }
-
-            return twtRes.Result;
+            return _htsConnectionHandler.BuildDvrInfos(cancellationToken);
         }
 
         public bool CanDelete(BaseItem item)
@@ -255,8 +243,6 @@ namespace TVHeadEnd
 
         private ChannelItemInfo ConvertToChannelItem(MyRecordingInfo item)
         {
-            var path = BuildRecordingPath(item.Id ?? string.Empty);
-
             _logger.LogDebug("[TVHclient] ConvertToChannelItem - Creating ChannelItemInfo");
 
             var channelItem = new ChannelItemInfo
@@ -271,36 +257,8 @@ namespace TVHeadEnd
                 Id = item.Id,
                 MediaType = item.ChannelType == MediaBrowser.Model.LiveTv.ChannelType.TV ? ChannelMediaType.Video : ChannelMediaType.Audio,
                 IsLiveStream = false,
-                MediaSources = new List<MediaSourceInfo>
-                {
-                    new MediaSourceInfo
-                    {
-                        Path = path,
-                        Protocol = path.StartsWith("http", StringComparison.OrdinalIgnoreCase) ? MediaProtocol.Http : MediaProtocol.File,
-                        Id = item.Id,
-                        Container = "mpegts",
-                        AnalyzeDurationMs = 2000,
-                        MediaStreams = new List<MediaStream>
-                        {
-                            new MediaStream
-                            {
-                                Type = MediaStreamType.Video,
-                                // Set the index to -1 because we don't know the exact index of the video stream within the container
-                                Index = -1,
-                                // Set to true if unknown to enable deinterlacing
-                                IsInterlaced = true,
-                                RealFrameRate = 50.0F
-                            },
-                            new MediaStream
-                            {
-                                Type = MediaStreamType.Audio,
-                                // Set the index to -1 because we don't know the exact index of the audio stream within the container
-                                Index = -1
-                            }
-                        }
-                    }
-                },
-                // ParentIndexNumber = item.ParentIndexNumber,
+                // Only the stable recording ID belongs in the catalogue.
+                MediaSources = [],
                 PremiereDate = item.StartDate,
                 DateCreated = item.StartDate,
                 StartDate = item.StartDate,
@@ -308,28 +266,13 @@ namespace TVHeadEnd
                 // ProductionYear = item.ProductionYear,
                 // Studios = item.Studios,
                 Type = ChannelItemType.Media,
-                DateModified = item.DateLastUpdated,
+                DateModified = item.DateLastUpdated > _sourceRevision ? item.DateLastUpdated : _sourceRevision,
                 Overview = item.Overview,
                 // People = item.People
                 Etag = item.Status.ToString()
             };
 
             return channelItem;
-        }
-
-        private string BuildRecordingPath(string id)
-        {
-            try
-            {
-                // Built through the connection handler so the recording URL uses the web root
-                // TVHeadend reports, exactly like channel icons and stream URLs do.
-                return _htsConnectionHandler.GetAuthenticatedUrl("dvrfile/" + id);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "[TVHclient] RecordingsChannel: could not build a playback path for recording {RecordingId}", id);
-                return string.Empty;
-            }
         }
 
         /// <summary>
@@ -347,14 +290,54 @@ namespace TVHeadEnd
         {
             _logger.LogDebug("[TVHclient] GetRecordingGroups - Updateing TVHeadend Recording Items");
 
-            var allRecordings = (await GetAllRecordingsAsync(cancellationToken).ConfigureAwait(false)).ToList();
+            var allRecordings = await GetAllRecordingsAsync(cancellationToken).ConfigureAwait(false);
             var result = new ChannelItemResult();
             var items = new List<ChannelItemInfo>();
+            var shows = new List<MyRecordingInfo>();
+            var categories = new Dictionary<string, string?>();
 
-            var series = allRecordings
-                .Where(i => i.IsSeries)
-                .ToLookup(i => i.Name, StringComparer.OrdinalIgnoreCase);
+            void Include(string name, string? image)
+            {
+                if (!categories.TryGetValue(name, out var current) || string.IsNullOrEmpty(current))
+                {
+                    categories[name] = image;
+                }
+            }
 
+            foreach (var recording in allRecordings)
+            {
+                if (recording.IsSeries)
+                {
+                    shows.Add(recording);
+                }
+
+                if (recording.IsKids)
+                {
+                    Include("Kids", recording.ImageUrl);
+                }
+
+                if (recording.IsMovie)
+                {
+                    Include("Movies", recording.ImageUrl);
+                }
+
+                if (recording.IsNews)
+                {
+                    Include("News", recording.ImageUrl);
+                }
+
+                if (recording.IsSports)
+                {
+                    Include("Sports", recording.ImageUrl);
+                }
+
+                if (!recording.IsSeries && !recording.IsKids && !recording.IsMovie && !recording.IsNews && !recording.IsSports)
+                {
+                    Include("Others", recording.ImageUrl);
+                }
+            }
+
+            var series = shows.ToLookup(i => i.Name, StringComparer.OrdinalIgnoreCase);
             items.AddRange(series.OrderBy(i => i.Key).Select(i => new ChannelItemInfo
             {
                 Name = i.Key,
@@ -364,70 +347,19 @@ namespace TVHeadEnd
                 ImageUrl = FirstImageUrl(i)
             }));
 
-            var kids = allRecordings.Where(i => i.IsKids).ToList();
-
-            if (kids.Count > 0)
+            foreach (string name in new[] { "Kids", "Movies", "News", "Sports", "Others" })
             {
-                items.Add(new ChannelItemInfo
+                if (categories.TryGetValue(name, out var image))
                 {
-                    Name = "Kids",
-                    FolderType = ChannelFolderType.Container,
-                    Id = "kids",
-                    Type = ChannelItemType.Folder,
-                    ImageUrl = FirstImageUrl(kids)
-                });
-            }
-
-            var movies = allRecordings.Where(i => i.IsMovie).ToList();
-            if (movies.Count > 0)
-            {
-                items.Add(new ChannelItemInfo
-                {
-                    Name = "Movies",
-                    FolderType = ChannelFolderType.Container,
-                    Id = "movies",
-                    Type = ChannelItemType.Folder,
-                    ImageUrl = FirstImageUrl(movies)
-                });
-            }
-
-            var news = allRecordings.Where(i => i.IsNews).ToList();
-            if (news.Count > 0)
-            {
-                items.Add(new ChannelItemInfo
-                {
-                    Name = "News",
-                    FolderType = ChannelFolderType.Container,
-                    Id = "news",
-                    Type = ChannelItemType.Folder,
-                    ImageUrl = FirstImageUrl(news)
-                });
-            }
-
-            var sports = allRecordings.Where(i => i.IsSports).ToList();
-            if (sports.Count > 0)
-            {
-                items.Add(new ChannelItemInfo
-                {
-                    Name = "Sports",
-                    FolderType = ChannelFolderType.Container,
-                    Id = "sports",
-                    Type = ChannelItemType.Folder,
-                    ImageUrl = FirstImageUrl(sports)
-                });
-            }
-
-            var other = allRecordings.Where(i => !i.IsSports && !i.IsNews && !i.IsMovie && !i.IsKids && !i.IsSeries).ToList();
-            if (other.Count > 0)
-            {
-                items.Add(new ChannelItemInfo
-                {
-                    Name = "Others",
-                    FolderType = ChannelFolderType.Container,
-                    Id = "others",
-                    Type = ChannelItemType.Folder,
-                    ImageUrl = FirstImageUrl(other)
-                });
+                    items.Add(new ChannelItemInfo
+                    {
+                        Name = name,
+                        FolderType = ChannelFolderType.Container,
+                        Id = name.ToLowerInvariant(),
+                        Type = ChannelItemType.Folder,
+                        ImageUrl = image
+                    });
+                }
             }
 
             result.Items = items;
